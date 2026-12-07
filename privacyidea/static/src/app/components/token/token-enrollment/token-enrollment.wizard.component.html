@@ -19,9 +19,7 @@
 <div
   #scrollContainer
   appScrollToTop
-  aria-label="Token Enrollment"
-  class="token-enrollment-container"
-  i18n-aria-label="@@common.tokenEnrollment">
+  class="token-enrollment-container">
   @let preTopHtml = preTopHtml$ | async;
   @if (preTopHtml?.hasContent) {
     <div
@@ -35,11 +33,14 @@
     >
   }
   <form
-    class="margin-left-16"
+    class="margin-left-16 enrollment-content"
     (submit)="$event.preventDefault(); enrollToken()">
     <div class="enroll-button-container margin-top-16 margin-bottom-16">
-      <!-- A disabled button fires no hover events, so the wrapper carries the tooltip. -->
+      <!-- A disabled button fires no hover or click events, so the wrapper carries the tooltip and the click. -->
       <span
+        (click)="revealFieldErrors()"
+        (keydown.enter)="revealFieldErrors()"
+        tabindex="-1"
         [matTooltip]="enrollmentBlockedReason() ?? ''"
         [matTooltipDisabled]="!enrollmentBlockedReason()">
         <button
@@ -61,9 +62,11 @@
         <mat-icon>open_in_new</mat-icon>
       </button>
     </div>
+    <app-enrollment-policy-error [error]="enrollmentPoliciesError()" />
     <app-enroll-token-type-switch
-      [tokenTypeKey]="authService.defaultTokentype() || 'hotp'"
-      [wizard]="wizard" />
+      [tokenTypeKey]="tokenType().key"
+      [wizard]="wizard"
+      [enrollmentPolicies]="enrollmentPolicyState()" />
     @if (descriptionRequired()) {
       <mat-form-field class="input-width-l description-form">
         <mat-label i18n="@@common.description">Description</mat-label>
@@ -74,11 +77,11 @@
           placeholder="Enter description"
           rows="3"></textarea>
         <mat-hint align="end">{{ description().length }} / {{ tokenService.maxDescriptionLength }} </mat-hint>
-        @if (descriptionForm().errors().some(e => e.kind === 'required') && descriptionForm().touched()) {
+        @if (hasError(descriptionForm, ERR.required)) {
           <mat-error i18n="@@token.descriptionRequired">Description is <strong>required</strong>.</mat-error>
-        } @else if (descriptionForm().errors().some(e => e.kind === 'maxlength') && descriptionForm().touched()) {
+        } @else if (hasError(descriptionForm, ERR.maxLength)) {
           <mat-error i18n="@@token.descriptionCannot"
-            >Description cannot exceed <strong>80 characters</strong>.</mat-error
+            >Description must not exceed <strong>80 characters</strong>.</mat-error
           >
         }
       </mat-form-field>

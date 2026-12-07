@@ -93,6 +93,13 @@ describe("AuthService", () => {
     expect(authService).toBeTruthy();
   });
 
+  // Enrollment values come from the enrollment policies of the target, never from the rights of /auth.
+  it("does not offer enrollment values from the rights", () => {
+    for (const reader of ["rightsWithValues", "requireDescription", "checkForceServerGenerateOTPKey", "check2Step"]) {
+      expect(reader in authService).toBe(false);
+    }
+  });
+
   describe("rights if token is not set", () => {
     it("actionAllowed should return false if jwt data is not available", () => {
       expect(authService.actionAllowed("enable")).toBe(false);
@@ -200,33 +207,6 @@ describe("AuthService", () => {
     });
   });
 
-  describe("checkForceServerGenerateOTPKey", () => {
-    const jwtData = {
-      username: "alice",
-      realm: "defrealm",
-      nonce: "fake_nonce",
-      role: "user",
-      authtype: "password",
-      exp: 0,
-      rights: ["tokenlist"]
-    };
-
-    it("checkForceServerGenerateOTPKey should return false if right is not set", () => {
-      authService.jwtData.set(jwtData as JwtData);
-      expect(authService.checkForceServerGenerateOTPKey("totp")).toBe(false);
-      expect(authService.checkForceServerGenerateOTPKey("hotp")).toBe(false);
-      expect(authService.checkForceServerGenerateOTPKey("daypassword")).toBe(false);
-    });
-
-    it("checkForceServerGenerateOTPKey should return true only for the respective token type", () => {
-      jwtData.rights.push("totp_force_server_generate");
-      authService.jwtData.set(jwtData as JwtData);
-      expect(authService.checkForceServerGenerateOTPKey("totp")).toBe(true);
-      expect(authService.checkForceServerGenerateOTPKey("hotp")).toBe(false);
-      expect(authService.checkForceServerGenerateOTPKey("daypassword")).toBe(false);
-    });
-  });
-
   it("getHeaders returns PI-Authorization from LocalService", () => {
     mockLocal.getData.mockReturnValueOnce("tk-xyz");
     const headers = authService.getHeaders();
@@ -291,6 +271,36 @@ describe("AuthService", () => {
     expect(mockLocal.clearSession).toHaveBeenCalled();
     expect(routerMock.navigate).toHaveBeenCalledWith(["login"]);
     await routerMock.navigate.mock.results[0].value;
+  });
+
+  describe("logout redirect", () => {
+    let redirectSpy: jest.SpyInstance;
+
+    beforeEach(() => {
+      redirectSpy = jest
+        .spyOn(authService as unknown as { redirect: (url: string) => void }, "redirect")
+        .mockImplementation(() => undefined);
+    });
+
+    it("sends the browser to the logout redirect URL once the session is cleared", () => {
+      authService.authData.set({ logout_redirect_url: "https://sso.example.org/logout" } as unknown as AuthData);
+
+      authService.logout();
+
+      expect(redirectSpy).toHaveBeenCalledWith("https://sso.example.org/logout");
+      expect(mockLocal.clearSession.mock.invocationCallOrder[0]).toBeLessThan(
+        redirectSpy.mock.invocationCallOrder[0]
+      );
+    });
+
+    it("stays in the WebUI when no logout redirect URL is set", () => {
+      authService.authData.set({ logout_redirect_url: "" } as unknown as AuthData);
+
+      authService.logout();
+
+      expect(redirectSpy).not.toHaveBeenCalled();
+      expect(routerMock.navigate).toHaveBeenCalledWith(["login"]);
+    });
   });
 
   it("authtype, jwtExpDate and logoutTimeSeconds compute correctly", () => {
@@ -369,7 +379,7 @@ describe("AuthService", () => {
       id: 0,
       jsonrpc: "2.0",
       signature: "",
-      time: Date.now(),
+      time: Date.now() / 1000,
       version: "1.0",
       versionnumber: "3.12.4",
       detail: {},
@@ -473,63 +483,22 @@ describe("AuthService", () => {
     expect(authService.tokenRollover()).toEqual([]);
   });
 
-  it("rightsWithValues should parse rights with and without values", () => {
-    const authData = {
-      username: "bob",
-      realm: "realm",
-      nonce: "n",
-      role: "admin",
-      authtype: "cookie",
-      exp: 0,
-      rights: ["foo=bar", "baz=qux=quux", "simple"]
-    };
-    authService.authData.set(authData as unknown as AuthData);
-    const result = authService.rightsWithValues();
-    expect(result).toEqual({
-      foo: "bar",
-      baz: "qux=quux",
-      simple: null
-    });
-  });
+  describe("updateSubscriptionStatus", () => {
+    it("replaces the status and stores the new auth data", () => {
+      authService.authData.set({ token: "t", role: "admin", username: "admin", subscription_status: 2 } as AuthData);
 
-  describe("check2Step", () => {
-    beforeEach(() => {
-      authService.authData.set({} as unknown as AuthData);
+      authService.updateSubscriptionStatus(3);
+
+      expect(authService.subscriptionStatus()).toBe(3);
+      const stored = (mockLocal.saveData as jest.Mock).mock.calls.find((c) => c[0] === AUTH_DATA_STORAGE_KEY);
+      expect(JSON.parse(stored[1]).subscription_status).toBe(3);
     });
 
-    it("should return 'allow' if value is 'allow'", () => {
-      authService.authData.set({
-        rights: ["totp_2step=allow"]
-      } as unknown as AuthData);
-      expect(authService.check2Step("totp")).toBe("allow");
-    });
+    it("does nothing without a session", () => {
+      authService.updateSubscriptionStatus(3);
 
-    it("should return 'force' if value is 'force'", () => {
-      authService.authData.set({
-        rights: ["totp_2step=force"]
-      } as unknown as AuthData);
-      expect(authService.check2Step("totp")).toBe("force");
-    });
-
-    it("should return 'disabled' if value is not 'allow' or 'force'", () => {
-      authService.authData.set({
-        rights: ["totp_2step=deny"]
-      } as unknown as AuthData);
-      expect(authService.check2Step("totp")).toBe("disabled");
-    });
-
-    it("should return 'disabled' if right is not present", () => {
-      authService.authData.set({
-        rights: []
-      } as unknown as AuthData);
-      expect(authService.check2Step("totp")).toBe("disabled");
-    });
-
-    it("should keep value if right is present without value", () => {
-      authService.authData.set({
-        rights: ["totp_2step=allow", "totp_2step"]
-      } as unknown as AuthData);
-      expect(authService.check2Step("totp")).toBe("allow");
+      expect(authService.authData()).toBeNull();
+      expect(mockLocal.saveData).not.toHaveBeenCalled();
     });
   });
 
@@ -622,7 +591,7 @@ describe("AuthService", () => {
         id: 0,
         jsonrpc: "2.0",
         signature: "",
-        time: Date.now(),
+        time: Date.now() / 1000,
         version: "1.0",
         detail: {},
         result: {
@@ -729,6 +698,146 @@ describe("AuthService", () => {
       authService.logout();
 
       expect(sessionTimer.stopTimers).toHaveBeenCalled();
+    });
+  });
+
+  describe("server clock offset", () => {
+    const SERVER_NOW_MS = Date.parse("2025-06-01T12:00:00Z");
+    const VALIDITY_S = 3600;
+    const SEVEN_HOURS_MS = 7 * 3600 * 1000;
+
+    // The server stamps the JWT exp with its own clock: SERVER_NOW + validity.
+    const serverJwt = (): string => {
+      const payload: JwtData = {
+        username: "alice",
+        realm: "def",
+        nonce: "zz",
+        role: "admin",
+        authtype: "cookie",
+        exp: Math.floor(SERVER_NOW_MS / 1000) + VALIDITY_S,
+        rights: []
+      };
+      return ["hdr", b64url(payload), "sig"].join(".");
+    };
+
+    // `time` is the server's unix time in seconds (python time.time()), omitted when withTime is false.
+    const authResponse = (withTime = true): AuthResponse =>
+      ({
+        id: 0,
+        jsonrpc: "2.0",
+        signature: "",
+        ...(withTime ? { time: SERVER_NOW_MS / 1000 } : {}),
+        version: "1.0",
+        detail: {},
+        result: {
+          status: true,
+          value: {
+            menus: [],
+            realm: "def",
+            rights: [],
+            role: "admin",
+            token: serverJwt(),
+            username: "alice",
+            session_persistence: "tab"
+          }
+        }
+      }) as unknown as AuthResponse;
+
+    // Logs in while the browser clock reads SERVER_NOW + browserAheadMs.
+    const loginWithBrowserAhead = (browserAheadMs: number, withTime = true) => {
+      jest.setSystemTime(SERVER_NOW_MS + browserAheadMs);
+      const sub = authService.authenticate({ username: "alice", password: "x" }).subscribe();
+      httpMock.expectOne((r) => r.method === "POST" && r.url.includes("/auth")).flush(authResponse(withTime));
+      sub.unsubscribe();
+    };
+
+    // A fresh service instance on the same storage, as after a full page reload.
+    const reloadedService = (): AuthService => {
+      const fresh = TestBed.runInInjectionContext(() => new AuthService());
+      fresh.bootstrapSession();
+      return fresh;
+    };
+
+    // The mock storage warns on missing keys, so only count the service's own warnings.
+    const clockWarnings = (warn: jest.SpyInstance) =>
+      warn.mock.calls.filter((c) => !String(c[0]).startsWith("MockLocalService"));
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it("counts the session time from server time when the browser clock runs seven hours ahead", () => {
+      jest.spyOn(console, "warn").mockReturnValue();
+
+      loginWithBrowserAhead(SEVEN_HOURS_MS);
+
+      expect(authService.isAuthenticated()).toBe(true);
+      expect(authService.jwtLogoutTimeS()).toBeGreaterThanOrEqual(VALIDITY_S - 1);
+      expect(authService.jwtLogoutTimeS()).toBeLessThanOrEqual(VALIDITY_S);
+    });
+
+    it("counts the session time from server time when the browser clock runs seven hours behind", () => {
+      jest.spyOn(console, "warn").mockReturnValue();
+
+      loginWithBrowserAhead(-SEVEN_HOURS_MS);
+
+      expect(authService.jwtLogoutTimeS()).toBeGreaterThanOrEqual(VALIDITY_S - 1);
+      expect(authService.jwtLogoutTimeS()).toBeLessThanOrEqual(VALIDITY_S);
+    });
+
+    it("counts the session time from the browser clock when the response carries no server time", () => {
+      const warn = jest.spyOn(console, "warn").mockReturnValue();
+
+      loginWithBrowserAhead(-SEVEN_HOURS_MS, false);
+
+      expect(authService.jwtLogoutTimeS()).toBe(VALIDITY_S + SEVEN_HOURS_MS / 1000);
+      expect(clockWarnings(warn)).toHaveLength(0);
+    });
+
+    it("restores a stored session after a reload when it is still valid in server time", () => {
+      jest.spyOn(console, "warn").mockReturnValue();
+      loginWithBrowserAhead(SEVEN_HOURS_MS);
+
+      jest.advanceTimersByTime(60 * 1000);
+      const fresh = reloadedService();
+
+      expect(fresh.isAuthenticated()).toBe(true);
+      expect(fresh.jwtData()?.username).toBe("alice");
+      expect(fresh.jwtLogoutTimeS()).toBeGreaterThanOrEqual(VALIDITY_S - 61);
+      expect(fresh.jwtLogoutTimeS()).toBeLessThanOrEqual(VALIDITY_S - 60);
+    });
+
+    it("drops a stored session after a reload when it has expired in server time", () => {
+      jest.spyOn(console, "warn").mockReturnValue();
+      // Browser behind the server: on the browser clock alone the session would still look valid.
+      loginWithBrowserAhead(-SEVEN_HOURS_MS);
+
+      jest.advanceTimersByTime((VALIDITY_S + 60) * 1000);
+      const fresh = reloadedService();
+
+      expect(fresh.isAuthenticated()).toBe(false);
+      expect(fresh.jwtData()).toBeNull();
+      expect(mockLocal.clearSession).toHaveBeenCalled();
+    });
+
+    it("warns once at login when the browser clock is more than a minute off the server", () => {
+      const warn = jest.spyOn(console, "warn").mockReturnValue();
+
+      loginWithBrowserAhead(SEVEN_HOURS_MS);
+
+      expect(clockWarnings(warn)).toHaveLength(1);
+    });
+
+    it("does not warn when the browser clock is only a few seconds off the server", () => {
+      const warn = jest.spyOn(console, "warn").mockReturnValue();
+
+      loginWithBrowserAhead(2000);
+
+      expect(clockWarnings(warn)).toHaveLength(0);
     });
   });
 });

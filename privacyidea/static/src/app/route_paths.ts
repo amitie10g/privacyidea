@@ -16,8 +16,20 @@
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  **/
+/**
+ * The names of the route parameters that the edit pages of `admin.routes.ts` read through `ActivatedRoute.paramMap`.
+ * The routes and the pages both use these constants. The token, container and user details pages read their key from
+ * the URL through `ContentService`, so their `:serial` and `:username` parameters are not listed.
+ */
+export const ROUTE_PARAMS = {
+  ID: "id",
+  NAME: "name",
+  IDENTIFIER: "identifier"
+} as const;
+
 export const ROUTE_PATHS = {
   LOGIN: "/login",
+  PASSWORD_RECOVERY: "/recover",
   DASHBOARD: "/dashboard",
   SETTINGS: "/configuration/ui-settings",
   LOGS: "/logs",
@@ -95,5 +107,8 @@ export const ROUTE_PATHS = {
   EXTERNAL_SERVICES_TOKENGROUPS_DETAILS: "/external-services/tokengroups/details/",
   EXTERNAL_SERVICES_SERVICE_IDS: "/external-services/service-ids",
   EXTERNAL_SERVICES_SERVICE_IDS_NEW: "/external-services/service-ids/new",
-  EXTERNAL_SERVICES_SERVICE_IDS_DETAILS: "/external-services/service-ids/details/"
+  EXTERNAL_SERVICES_SERVICE_IDS_DETAILS: "/external-services/service-ids/details/",
+  EXTERNAL_SERVICES_WEBHOOKS: "/external-services/webhooks",
+  EXTERNAL_SERVICES_WEBHOOKS_NEW: "/external-services/webhooks/new",
+  EXTERNAL_SERVICES_WEBHOOKS_DETAILS: "/external-services/webhooks/details/"
 };

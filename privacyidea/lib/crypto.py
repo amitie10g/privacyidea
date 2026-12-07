@@ -48,7 +48,6 @@ import logging
 from dataclasses import dataclass
 from hashlib import sha256
 import secrets
-import random
 import string
 import binascii
 import ctypes
@@ -83,7 +82,10 @@ from cryptography.hazmat.primitives.asymmetric import padding as asym_padding
 
 
 def safe_compare(a, b):
-    return hmac.compare_digest(to_bytes(a), to_bytes(b))
+    def encode(value):
+        # surrogatepass: a lone surrogate from a JSON request compares as a mismatch instead of raising
+        return value.encode("utf8", "surrogatepass") if isinstance(value, str) else value
+    return hmac.compare_digest(encode(a), encode(b))
 
 
 ROUNDS = 9
@@ -354,6 +356,39 @@ def verify_with_pepper(passwordhash, password):
     key = get_app_config_value("PI_PEPPER", "missing")
 
     return verify_pass_hash(key + password, passwordhash)
+
+
+def _auth_cache_secret(username: str, realm: str, resolver: str, password: str) -> str:
+    """
+    The value the authentication cache hashes instead of the password: an HMAC keyed with
+    ``PI_PEPPER`` over the password and the user it authenticated. The prefix keeps it apart
+    from the admin password hash, which also uses the pepper, and the user fields keep an
+    entry from verifying for another user, realm or resolver. As a fixed-length hex string
+    it never exceeds the size limit of a hash algorithm.
+    """
+    key = get_app_config_value("PI_PEPPER", "missing")
+    message = "\0".join(["authcache", username or "", realm or "", resolver or "", password or ""])
+    return hmac.new(to_bytes(key), to_bytes(message), sha256).hexdigest()
+
+
+def hash_auth_cache_entry(username: str, realm: str, resolver: str, password: str) -> str:
+    """
+    Hash the password of a successful authentication for the authentication cache, bound to
+    the user and peppered with ``PI_PEPPER``.
+
+    :return: the hash string to store
+    """
+    return pass_hash(_auth_cache_secret(username, realm, resolver, password))
+
+
+def verify_auth_cache_entry(auth_hash: str, username: str, realm: str, resolver: str, password: str) -> bool:
+    """
+    Check a password against a hash made by :func:`hash_auth_cache_entry` for the same user.
+
+    :raises ValueError: if the stored hash can not be read
+    :return: whether the password matches the hash
+    """
+    return verify_pass_hash(_auth_cache_secret(username, realm, resolver, password), auth_hash)
 
 
 def init_hsm():
@@ -1080,8 +1115,9 @@ def generate_password(size=6, characters=string.ascii_lowercase + string.ascii_u
     passwd = [secrets.choice(str) for str in requirements]
     # fill the password until size with allowed characters
     passwd.extend(secrets.choice(characters) for _x in range(size - len(requirements)))
-    # Shuffle, so that we mix the requirements and the generic characters
-    random.shuffle(passwd)
+    # Shuffle, so that we mix the requirements and the generic characters. The positions are part of the password,
+    # so they come from the system random generator as well.
+    secrets.SystemRandom().shuffle(passwd)
     return "".join(passwd)
 
 

@@ -70,6 +70,11 @@ export class EnrollPasskeyComponent extends EnrollTokenBase<PasskeyEnrollmentDat
 
   readonly registrationFailed = signal(false);
 
+  // No own fields, and buildEnrollmentArgs() reports an unsupported browser.
+  override markFieldsTouched(): void {
+    // Nothing to mark.
+  }
+
   buildEnrollmentArgs(basicEnrollmentData: TokenEnrollmentData): EnrollmentArgs<PasskeyEnrollmentData> | null {
     if (!navigator.credentials?.create) {
       const errorMsg = $localize`:@@token.passkeyWebauthn:Passkey/WebAuthn is not supported by this browser.`;
@@ -235,6 +240,9 @@ export class EnrollPasskeyComponent extends EnrollTokenBase<PasskeyEnrollmentDat
     if (extResults?.credProps) {
       passkeyFinalizeData.credProps = extResults.credProps;
     }
+    // The finalize mapper filters these values
+    passkeyFinalizeData.transports = attestationResponse.getTransports?.();
+    passkeyFinalizeData.prf = extResults?.prf;
     return lastValueFrom(
       this.tokenService.enrollToken({
         data: passkeyFinalizeData,

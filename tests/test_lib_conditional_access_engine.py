@@ -22,6 +22,7 @@ pre-check lock test, and the policy-evaluation workflow (stage selection,
 de-duplication, dry-run, and the LOCK_USER / PERMANENT_LOCK_USER actions).
 """
 import ipaddress
+import json
 from collections.abc import Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta, UTC
@@ -29,9 +30,12 @@ from email import message_from_string
 
 from unittest import mock
 
+import responses
+
 from privacyidea.lib.conditional_access import engine
 from privacyidea.lib.conditional_access.authentication_event_types import (AuthEventType, AuthLogUserRole,
-                                                                           CountMode, RestrictionCause)
+                                                                           CountMode, RestrictionCause,
+                                                                           TRACKABLE_EVENT_TYPES)
 from privacyidea.lib.conditional_access.conditions import (CONDITION_TYPES, ConditionOperator, ConditionType,
                                                            ConditionTypeSpec, condition_matches,
                                                            conditions_match_row, policy_conditions_are_scopable,
@@ -39,6 +43,7 @@ from privacyidea.lib.conditional_access.conditions import (CONDITION_TYPES, Cond
 from privacyidea.lib.conditional_access.context import CAContext
 from privacyidea.lib.conditional_access.engine import (
     AccessDecision,
+    _render_webhook_payload,
     ConditionalAccessAction,
     ConditionalAccessTarget,
     count_subject_events,
@@ -71,6 +76,7 @@ from privacyidea.lib.conditional_access.policy import (StageDefinition, StageAct
 from privacyidea.lib.framework import get_app_config
 from privacyidea.lib.smtpserver import add_smtpserver, delete_smtpserver
 from privacyidea.lib.user import User
+from privacyidea.lib.webhook import ContentType, delete_webhook, set_webhook
 from privacyidea.models import Admin, db
 from privacyidea.models.authentication_log import AuthenticationLog
 from privacyidea.models.conditional_access_policy import (
@@ -156,6 +162,22 @@ class ConditionalAccessEngineTestCase(ConditionalAccessTestCase):
         # 3 users, 2 failures each from the same IP -> 3 distinct users, not 6 rows.
         self._seed_ip_events(ip, AuthEventType.PASSWORD_FAIL, n_users=3, per_user=2)
         self.assertEqual(3, count_distinct_users_for_ip(ip, [AuthEventType.PASSWORD_FAIL], 300))
+
+    def test_count_distinct_users_for_ip_without_some_rows(self):
+        ip = "10.0.0.12"
+        self._seed_ip_unknown_events(ip, AuthEventType.USER_UNKNOWN, ["ghost1", "ghost2", "ghost1", "ghost3"])
+        row_ids = {}
+        for row in db.session.query(AuthenticationLog).filter_by(source_ip=ip).order_by(AuthenticationLog.id):
+            row_ids.setdefault(row.username, []).append(row.id)
+        # ghost1 is still counted through its other row
+        self.assertEqual(3, count_distinct_users_for_ip(ip, [AuthEventType.USER_UNKNOWN], 300,
+                                                        exclude_row_ids=(row_ids["ghost1"][-1],)))
+        # ghost3 has no other row
+        self.assertEqual(2, count_distinct_users_for_ip(ip, [AuthEventType.USER_UNKNOWN], 300,
+                                                        exclude_row_ids=(row_ids["ghost3"][0],)))
+        self.assertEqual(2, count_distinct_users_for_ip(ip, [AuthEventType.USER_UNKNOWN], 300,
+                                                        exclude_row_ids=(row_ids["ghost1"][-1], row_ids["ghost3"][0])))
+        self.assertEqual(3, count_distinct_users_for_ip(ip, [AuthEventType.USER_UNKNOWN], 300, exclude_row_ids=()))
 
     def test_count_distinct_users_for_ip_filters_ip_and_type(self):
         self._seed_ip_events("10.0.0.1", AuthEventType.PASSWORD_FAIL, n_users=4)
@@ -247,6 +269,16 @@ class ConditionalAccessEngineTestCase(ConditionalAccessTestCase):
         self._seed_ip_attempt(ip, "s1", [AuthEventType.PASSWORD_FAIL, AuthEventType.SUSPENDED_API_KEY_USED])
         self._seed_ip_attempt(ip, "s2", [AuthEventType.PASSWORD_FAIL])
         self.assertEqual(2, count_ip_attempts(ip, [AuthEventType.PASSWORD_FAIL], 300))
+
+    def test_count_ip_attempts_a_post_authentication_fail_represents_its_attempt(self):
+        # Unlike a client signal, an error after the authentication is what the attempt reached: it represents the
+        # attempt, so a policy tracking it counts the attempt, and one tracking the challenge before it does not.
+        ip = "10.1.0.10"
+        self._seed_ip_attempt(ip, "p1", [AuthEventType.CHALLENGE_TRIGGERED, AuthEventType.POST_AUTHENTICATION_FAIL])
+        self._seed_ip_attempt(ip, "p2", [AuthEventType.CHALLENGE_TRIGGERED])
+        self.assertEqual(1, count_ip_attempts(ip, [AuthEventType.CHALLENGE_TRIGGERED], 300))
+        self.assertEqual(1, count_ip_attempts(ip, [AuthEventType.POST_AUTHENTICATION_FAIL], 300))
+        self.assertIn(AuthEventType.POST_AUTHENTICATION_FAIL, TRACKABLE_EVENT_TYPES)
 
     def test_count_ip_attempts_login_success_supersedes_failure_in_attempt(self):
         # A LOGIN_SUCCESS is terminal for its attempt (fetched even though untracked), so a failed row in the same
@@ -514,21 +546,15 @@ class ConditionalAccessEngineTestCase(ConditionalAccessTestCase):
         self.assertFalse(is_user_locked(self.user))
 
     def test_is_user_locked_timed_future(self):
-        db.session.add(UserLockState(resolver=self.user.resolver, uid=self.user.uid, realm=self.user.realm,
-                                        lock_expires_at=utc_now() + timedelta(seconds=600)))
-        db.session.commit()
+        self._lock_user_for()
         self.assertTrue(is_user_locked(self.user))
 
     def test_is_user_locked_timed_expired(self):
-        db.session.add(UserLockState(resolver=self.user.resolver, uid=self.user.uid, realm=self.user.realm,
-                                        lock_expires_at=utc_now() - timedelta(seconds=600)))
-        db.session.commit()
+        self._lock_user(utc_now() - timedelta(seconds=600))
         self.assertFalse(is_user_locked(self.user))
 
     def test_is_user_locked_permanent(self):
-        db.session.add(UserLockState(resolver=self.user.resolver, uid=self.user.uid, realm=self.user.realm,
-                                        lock_expires_at=None))
-        db.session.commit()
+        self._lock_user(None)
         self.assertTrue(is_user_locked(self.user))
 
     def test_is_user_locked_unresolved_user(self):
@@ -537,9 +563,7 @@ class ConditionalAccessEngineTestCase(ConditionalAccessTestCase):
     # --- get_user_lock clear_expired ---------------------------------------
 
     def _add_lock_action(self, lock_expires_at):
-        db.session.add(UserLockState(resolver=self.user.resolver, uid=self.user.uid,
-                                        realm=self.user.realm, lock_expires_at=lock_expires_at))
-        db.session.commit()
+        self._lock_user(lock_expires_at)
 
     def test_clear_expired_deletes_stale_row(self):
         # An expired timed lock is dropped when the pre-check opts in.
@@ -579,18 +603,15 @@ class ConditionalAccessEngineTestCase(ConditionalAccessTestCase):
         self.assertFalse(is_ip_blocked("203.0.113.5"))
 
     def test_is_ip_blocked_timed_future(self):
-        db.session.add(BlockList(ip="203.0.113.5", block_expires_at=utc_now() + timedelta(seconds=600)))
-        db.session.commit()
+        self._block_ip_for("203.0.113.5")
         self.assertTrue(is_ip_blocked("203.0.113.5"))
 
     def test_is_ip_blocked_timed_expired(self):
-        db.session.add(BlockList(ip="203.0.113.5", block_expires_at=utc_now() - timedelta(seconds=600)))
-        db.session.commit()
+        self._block_ip("203.0.113.5", utc_now() - timedelta(seconds=600))
         self.assertFalse(is_ip_blocked("203.0.113.5"))
 
     def test_is_ip_blocked_permanent(self):
-        db.session.add(BlockList(ip="203.0.113.5", block_expires_at=None))
-        db.session.commit()
+        self._block_ip("203.0.113.5", None)
         self.assertTrue(is_ip_blocked("203.0.113.5"))
 
     def test_is_ip_blocked_empty_ip(self):
@@ -601,8 +622,7 @@ class ConditionalAccessEngineTestCase(ConditionalAccessTestCase):
     def test_is_ip_blocked_finds_a_row_under_another_spelling_of_the_address(self):
         # g.client_ip is request.remote_addr verbatim wherever no proxy override is configured, so the
         # lookup cannot assume the spelling it is handed is the one the row was filed under.
-        db.session.add(BlockList(ip="2001:db8::1", block_expires_at=utc_now() + timedelta(seconds=600)))
-        db.session.commit()
+        self._block_ip_for("2001:db8::1")
         self.assertTrue(is_ip_blocked("2001:0DB8::0:1"))
 
     def test_the_engine_files_a_block_under_the_canonical_identifier(self):
@@ -620,21 +640,18 @@ class ConditionalAccessEngineTestCase(ConditionalAccessTestCase):
 
     def test_get_ip_block_timed_reports_remaining(self):
         now = utc_now()
-        db.session.add(BlockList(ip="203.0.113.5", block_expires_at=now + timedelta(seconds=600)))
-        db.session.commit()
+        self._block_ip("203.0.113.5", now + timedelta(seconds=600))
         block = get_ip_block("203.0.113.5", now=now)
         self.assertEqual(False, block.permanent, block)
         self.assertEqual(600, block.seconds_remaining, block)
         self.assertIsNotNone(block.expires_at, block)
 
     def test_get_ip_block_expired_reads_as_unblocked(self):
-        db.session.add(BlockList(ip="203.0.113.5", block_expires_at=utc_now() - timedelta(seconds=1)))
-        db.session.commit()
+        self._block_ip("203.0.113.5", utc_now() - timedelta(seconds=1))
         self.assertIsNone(get_ip_block("203.0.113.5"))
 
     def test_get_ip_block_permanent(self):
-        db.session.add(BlockList(ip="203.0.113.5", block_expires_at=None))
-        db.session.commit()
+        self._block_ip("203.0.113.5", None)
         block = get_ip_block("203.0.113.5")
         self.assertEqual(True, block.permanent, block)
         self.assertIsNone(block.seconds_remaining, block)
@@ -642,41 +659,37 @@ class ConditionalAccessEngineTestCase(ConditionalAccessTestCase):
 
     # --- get_ip_block clear_expired -------------------------------------------
 
-    def _add_block(self, ip, block_expires_at):
-        db.session.add(BlockList(ip=ip, block_expires_at=block_expires_at))
-        db.session.commit()
-
     def test_ip_clear_expired_deletes_stale_row(self):
         # An expired timed block is dropped when the pre-check opts in.
-        self._add_block("203.0.113.5", utc_now() - timedelta(seconds=600))
+        self._block_ip("203.0.113.5", utc_now() - timedelta(seconds=600))
         self.assertIsNone(get_ip_block("203.0.113.5", clear_expired=True))
-        self.assertIsNone(self._block("203.0.113.5"))
+        self.assertIsNone(self._block_state("203.0.113.5"))
 
     def test_ip_clear_expired_default_keeps_stale_row(self):
         # The default is a pure read: an expired row reads as unblocked but stays.
-        self._add_block("203.0.113.5", utc_now() - timedelta(seconds=600))
+        self._block_ip("203.0.113.5", utc_now() - timedelta(seconds=600))
         self.assertIsNone(get_ip_block("203.0.113.5"))
-        self.assertIsNotNone(self._block("203.0.113.5"))
+        self.assertIsNotNone(self._block_state("203.0.113.5"))
 
     def test_ip_clear_expired_keeps_active_block(self):
         # A still-active timed block is never deleted, even with clear_expired.
-        self._add_block("203.0.113.5", utc_now() + timedelta(seconds=600))
+        self._block_ip("203.0.113.5", utc_now() + timedelta(seconds=600))
         self.assertIsNotNone(get_ip_block("203.0.113.5", clear_expired=True))
-        self.assertIsNotNone(self._block("203.0.113.5"))
+        self.assertIsNotNone(self._block_state("203.0.113.5"))
 
     def test_ip_clear_expired_keeps_permanent_block(self):
         # A permanent block is never deleted, even with clear_expired.
-        self._add_block("203.0.113.5", None)
+        self._block_ip("203.0.113.5", None)
         block = get_ip_block("203.0.113.5", clear_expired=True)
         self.assertIsNotNone(block)
         self.assertTrue(block.permanent)
-        self.assertIsNotNone(self._block("203.0.113.5"))
+        self.assertIsNotNone(self._block_state("203.0.113.5"))
 
     def test_is_ip_blocked_clear_expired_deletes_stale_row(self):
         # The boolean wrapper threads clear_expired through to get_ip_block.
-        self._add_block("203.0.113.5", utc_now() - timedelta(seconds=600))
+        self._block_ip("203.0.113.5", utc_now() - timedelta(seconds=600))
         self.assertFalse(is_ip_blocked("203.0.113.5", clear_expired=True))
-        self.assertIsNone(self._block("203.0.113.5"))
+        self.assertIsNone(self._block_state("203.0.113.5"))
 
     # --- evaluate_conditional_access_policies --------------------------------------------
 
@@ -861,7 +874,7 @@ class ConditionalAccessEngineTestCase(ConditionalAccessTestCase):
         self._seed_events(AuthEventType.LOGIN_SUCCESS, 1, timestamp=now - timedelta(seconds=200))
 
         evaluate_conditional_access_policies(CAContext(self.user, source_ip=ip), AuthEventType.PASSWORD_FAIL, now=now)
-        self.assertIsNotNone(self._block(ip))
+        self.assertIsNotNone(self._block_state(ip))
 
     def test_expired_lock_is_reapplied_when_the_threshold_is_still_met(self):
         # An expired lock leaves the failures in the window, so the stage locks the user again rather than leaving a
@@ -1234,7 +1247,7 @@ class ConditionalAccessEngineTestCase(ConditionalAccessTestCase):
         self.assertEqual("dry_ip", outcomes[0].policy_name)
         self.assertEqual(str(ConditionalAccessAction.BLOCK_IP), outcomes[0].action_type)
         # Dry run: the IP is never actually blocked.
-        self.assertIsNone(self._block(ip))
+        self.assertIsNone(self._block_state(ip))
 
     def test_a_failing_policy_does_not_cost_the_other_policies_their_evaluation(self):
         # Each policy is guarded separately, so one policy raising does not disable the ones ordered behind it or
@@ -1354,7 +1367,7 @@ class ConditionalAccessEngineTestCase(ConditionalAccessTestCase):
                 AuthEventType.PASSWORD_FAIL)
 
         self.assertListEqual([], outcomes)
-        self.assertIsNone(self._block("127.0.0.1"))
+        self.assertIsNone(self._block_state("127.0.0.1"))
 
     def test_a_restriction_that_is_not_in_force_records_nothing(self):
         # The write reported success, but nothing can be read back from the row it claims to have written - the
@@ -1406,7 +1419,7 @@ class ConditionalAccessEngineTestCase(ConditionalAccessTestCase):
 
         self.assertListEqual([("ip_live", str(ConditionalAccessAction.BLOCK_IP))],
                              [(outcome.policy_name, outcome.action_type) for outcome in outcomes])
-        self.assertIsNotNone(self._block("203.0.113.7"))
+        self.assertIsNotNone(self._block_state("203.0.113.7"))
 
     def test_a_dry_run_outcome_survives_a_restriction_that_is_not_in_force(self):
         # A dry-run outcome records what a policy *would* have done and never claimed to have written anything,
@@ -1580,10 +1593,7 @@ class ConditionalAccessEngineTestCase(ConditionalAccessTestCase):
 
     def test_permanent_lock_not_downgraded_to_timed(self):
         # Pre-existing permanent lock (set by a higher-severity stage).
-        db.session.add(UserLockState(resolver=self.user.resolver, uid=self.user.uid,
-                                        realm=self.user.realm,
-                                        lock_expires_at=None))
-        db.session.commit()
+        self._lock_user(None)
         # A timed LOCK_USER policy now tries to lock the same user.
         self._make_policy(name="timed", counter_type=AuthEventType.MFA_FAIL)
         self._seed_events(AuthEventType.MFA_FAIL, 3)
@@ -1596,10 +1606,7 @@ class ConditionalAccessEngineTestCase(ConditionalAccessTestCase):
         # The guard itself, against a lock already on the row: reachable when two requests race past the
         # pre-check, or through an endpoint that has no gate. See test_two_policies_leave_the_longest_lock for
         # the path this rule exists for.
-        db.session.add(UserLockState(resolver=self.user.resolver, uid=self.user.uid, realm=self.user.realm,
-                                        lock_expires_at=utc_now() + timedelta(seconds=3600),
-                                        error_message="MSG-LONG"))
-        db.session.commit()
+        self._lock_user(utc_now() + timedelta(seconds=3600), error_message="MSG-LONG")
         self._make_policy(name="short", counter_type=AuthEventType.MFA_FAIL,
                           stages=(StageDefinition(3, [StageActionDefinition(ConditionalAccessAction.LOCK_USER,
                                                                                {"duration_seconds": 600})],
@@ -1612,10 +1619,7 @@ class ConditionalAccessEngineTestCase(ConditionalAccessTestCase):
 
     def test_a_longer_lock_replaces_a_shorter_one(self):
         # The other direction is an escalation and must go through, error message and all.
-        db.session.add(UserLockState(resolver=self.user.resolver, uid=self.user.uid, realm=self.user.realm,
-                                        lock_expires_at=utc_now() + timedelta(seconds=600),
-                                        error_message="MSG-SHORT"))
-        db.session.commit()
+        self._lock_user_for(error_message="MSG-SHORT")
         self._make_policy(name="long", counter_type=AuthEventType.MFA_FAIL,
                           stages=(StageDefinition(3, [StageActionDefinition(ConditionalAccessAction.LOCK_USER,
                                                                                {"duration_seconds": 3600})],
@@ -1744,8 +1748,7 @@ class ConditionalAccessEngineTestCase(ConditionalAccessTestCase):
     def test_allowlisted_ip_block_row_is_not_enforced(self):
         # Even with an existing block row, an allowlisted IP reads as not blocked, so adding an IP to the
         # allowlist immediately lifts a stale or mistaken block.
-        db.session.add(BlockList(ip="203.0.113.7", block_expires_at=utc_now() + timedelta(seconds=900)))
-        db.session.commit()
+        self._block_ip("203.0.113.7", utc_now() + timedelta(seconds=900))
         self.assertTrue(is_ip_blocked("203.0.113.7"))
         with never_block_config("203.0.113.0/24"):
             self.assertFalse(is_ip_blocked("203.0.113.7"))
@@ -1756,8 +1759,7 @@ class ConditionalAccessEngineTestCase(ConditionalAccessTestCase):
     def test_allowlisted_ip_block_row_is_removed_by_the_auth_pre_check(self):
         # The auth pre-check passes clear_expired, so the first authentication after the
         # IP was allowlisted drops the now-unenforceable row.
-        db.session.add(BlockList(ip="203.0.113.7", block_expires_at=None))
-        db.session.commit()
+        self._block_ip("203.0.113.7", None)
         with never_block_config("203.0.113.0/24"):
             self.assertFalse(is_ip_blocked("203.0.113.7", clear_expired=True))
         self.assertEqual(0, db.session.query(BlockList).count())
@@ -1774,7 +1776,7 @@ class ConditionalAccessEngineTestCase(ConditionalAccessTestCase):
             stages=(StageDefinition(3, [StageActionDefinition(ConditionalAccessAction.BLOCK_IP, 900)]),))
         self._seed_ip_events(ip, AuthEventType.PASSWORD_FAIL, n_users=3)
         evaluate_conditional_access_policies(CAContext(self.user, ip), AuthEventType.PASSWORD_FAIL)
-        block = self._block(ip)
+        block = self._block_state(ip)
         self.assertIsNotNone(block)
         self.assertIsNotNone(block.block_expires_at)
         self.assertGreater(block.block_expires_at, utc_now())
@@ -1798,34 +1800,32 @@ class ConditionalAccessEngineTestCase(ConditionalAccessTestCase):
                           stages=(StageDefinition(3, [StageActionDefinition(ConditionalAccessAction.BLOCK_IP)]),))
         self._seed_ip_events(ip, AuthEventType.PASSWORD_FAIL, n_users=3)
         evaluate_conditional_access_policies(CAContext(self.user, ip), AuthEventType.PASSWORD_FAIL)
-        self.assertIsNone(self._block(ip))
+        self.assertIsNone(self._block_state(ip))
 
     def test_block_ip_does_not_downgrade_permanent_block(self):
         ip = "203.0.113.7"
         # Pre-existing permanent block (block_expires_at is None).
-        db.session.add(BlockList(ip=ip, block_expires_at=None))
-        db.session.commit()
+        self._block_ip(ip, None)
         self._make_policy(name="blocktimed", counter_type=AuthEventType.PASSWORD_FAIL,
                           target=ConditionalAccessTarget.SOURCE_IP,
                           stages=(StageDefinition(3, [StageActionDefinition(ConditionalAccessAction.BLOCK_IP, 900)]),))
         self._seed_ip_events(ip, AuthEventType.PASSWORD_FAIL, n_users=3)
         evaluate_conditional_access_policies(CAContext(self.user, ip), AuthEventType.PASSWORD_FAIL)
         # The permanent block must remain permanent (block_expires_at stays None).
-        self.assertIsNone(self._block(ip).block_expires_at)
+        self.assertIsNone(self._block_state(ip).block_expires_at)
         self.assertTrue(is_ip_blocked(ip))
 
     def test_a_shorter_block_does_not_replace_a_longer_one(self):
         # The guard itself, against a block already on the row - the IP mirror of
         # test_a_shorter_lock_does_not_replace_a_longer_one.
         ip = "203.0.113.7"
-        db.session.add(BlockList(ip=ip, block_expires_at=utc_now() + timedelta(seconds=3600)))
-        db.session.commit()
+        self._block_ip(ip, utc_now() + timedelta(seconds=3600))
         self._make_policy(name="shortblock", counter_type=AuthEventType.PASSWORD_FAIL,
                           target=ConditionalAccessTarget.SOURCE_IP,
                           stages=(StageDefinition(3, [StageActionDefinition(ConditionalAccessAction.BLOCK_IP, 600)]),))
         self._seed_ip_events(ip, AuthEventType.PASSWORD_FAIL, n_users=3)
         evaluate_conditional_access_policies(CAContext(self.user, ip), AuthEventType.PASSWORD_FAIL)
-        remaining = (self._block(ip).block_expires_at - utc_now()).total_seconds()
+        remaining = (self._block_state(ip).block_expires_at - utc_now()).total_seconds()
         self.assertAlmostEqual(3600, remaining, delta=5)
 
     def test_two_policies_leave_the_longest_block(self):
@@ -1840,7 +1840,7 @@ class ConditionalAccessEngineTestCase(ConditionalAccessTestCase):
                           stages=(StageDefinition(3, [StageActionDefinition(ConditionalAccessAction.BLOCK_IP, 600)]),))
         self._seed_ip_events(ip, AuthEventType.PASSWORD_FAIL, n_users=3)
         evaluate_conditional_access_policies(CAContext(self.user, ip), AuthEventType.PASSWORD_FAIL)
-        remaining = (self._block(ip).block_expires_at - utc_now()).total_seconds()
+        remaining = (self._block_state(ip).block_expires_at - utc_now()).total_seconds()
         self.assertAlmostEqual(3600, remaining, delta=5)
 
     def test_a_second_policy_may_still_lengthen_the_block(self):
@@ -1854,7 +1854,7 @@ class ConditionalAccessEngineTestCase(ConditionalAccessTestCase):
                           stages=(StageDefinition(3, [StageActionDefinition(ConditionalAccessAction.BLOCK_IP, 3600)]),))
         self._seed_ip_events(ip, AuthEventType.PASSWORD_FAIL, n_users=3)
         evaluate_conditional_access_policies(CAContext(self.user, ip), AuthEventType.PASSWORD_FAIL)
-        remaining = (self._block(ip).block_expires_at - utc_now()).total_seconds()
+        remaining = (self._block_state(ip).block_expires_at - utc_now()).total_seconds()
         self.assertAlmostEqual(3600, remaining, delta=5)
 
     def test_permanent_block_ip_action(self):
@@ -1866,7 +1866,7 @@ class ConditionalAccessEngineTestCase(ConditionalAccessTestCase):
                               3, [StageActionDefinition(ConditionalAccessAction.PERMANENT_BLOCK_IP)]),))
         self._seed_ip_events(ip, AuthEventType.PASSWORD_FAIL, n_users=3)
         evaluate_conditional_access_policies(CAContext(self.user, ip), AuthEventType.PASSWORD_FAIL)
-        block = self._block(ip)
+        block = self._block_state(ip)
         self.assertIsNotNone(block)
         self.assertIsNone(block.block_expires_at)
         self.assertTrue(is_ip_blocked(ip))
@@ -1881,7 +1881,7 @@ class ConditionalAccessEngineTestCase(ConditionalAccessTestCase):
                                   3, [StageActionDefinition(ConditionalAccessAction.PERMANENT_BLOCK_IP, 900)]),))
         self._seed_ip_events(ip, AuthEventType.PASSWORD_FAIL, n_users=3)
         evaluate_conditional_access_policies(CAContext(self.user, ip), AuthEventType.PASSWORD_FAIL)
-        self.assertIsNone(self._block(ip).block_expires_at)
+        self.assertIsNone(self._block_state(ip).block_expires_at)
 
     def test_permanent_block_ip_without_source_ip_skipped(self):
         # Like BLOCK_IP, a request with no source IP is logged and skipped, not raised.
@@ -1902,7 +1902,7 @@ class ConditionalAccessEngineTestCase(ConditionalAccessTestCase):
         self._seed_ip_events(ip, AuthEventType.PASSWORD_FAIL, n_users=3)
         evaluate_conditional_access_policies(CAContext(self.user, ip), AuthEventType.PASSWORD_FAIL)
         # The block runs out while the failures are still in the window.
-        block = self._block(ip)
+        block = self._block_state(ip)
         block.block_expires_at = utc_now() - timedelta(seconds=10)
         db.session.commit()
         self.assertFalse(is_ip_blocked(ip))
@@ -1953,7 +1953,7 @@ class ConditionalAccessEngineTestCase(ConditionalAccessTestCase):
         self.assertIsNotNone(state)
         self.assertIsNotNone(state.lock_expires_at)
         # IP blocked permanently: the timed block did not downgrade the permanent one
-        block = self._block(ip)
+        block = self._block_state(ip)
         self.assertIsNotNone(block)
         self.assertIsNone(block.block_expires_at)
         self.assertTrue(is_ip_blocked(ip))
@@ -2951,7 +2951,7 @@ class ConditionalAccessEngineTestCase(ConditionalAccessTestCase):
                           stages=(StageDefinition(3, block, error_message="Blocked for {duration}."),))
         self._seed_ip_events(ip, AuthEventType.PASSWORD_FAIL, n_users=1, per_user=3)
         evaluate_conditional_access_policies(CAContext(self.user, ip), AuthEventType.PASSWORD_FAIL)
-        self.assertEqual("Blocked for {duration}.", self._block(ip).error_message)
+        self.assertEqual("Blocked for {duration}.", self._block_state(ip).error_message)
         self.assertEqual("Blocked for {duration}.", get_ip_block(ip).error_message)
 
     def test_render_error_message_substitutes_only_the_duration_tag(self):
@@ -3086,3 +3086,348 @@ class ConditionalAccessEngineTestCase(ConditionalAccessTestCase):
         state = self._state()
         self.assertIsNone(state.lock_expires_at)
         self.assertEqual("Locked for {duration}.", state.error_message)
+
+    # --- WEBHOOK action -------------------------------------------------------
+
+    WEBHOOK_URL = "https://siem.example.com/ca"
+
+    def _make_webhook(self, identifier="ca-hook", **kwargs):
+        """Create a webhook definition for a WEBHOOK stage action and drop it again after the test."""
+        set_webhook(identifier, url=self.WEBHOOK_URL, **kwargs)
+        self.addCleanup(delete_webhook, identifier)
+        return identifier
+
+    @responses.activate
+    def test_webhook_action_fires_when_the_stage_trips(self):
+        responses.add(responses.POST, self.WEBHOOK_URL, json={"ok": True}, status=200)
+        self._make_webhook()
+        self._make_policy(
+            name="hook", counter_type=AuthEventType.MFA_FAIL,
+            stages=(StageDefinition(3, [StageActionDefinition(ConditionalAccessAction.WEBHOOK,
+                                                              {"webhook": "ca-hook"})]),))
+        self._seed_events(AuthEventType.MFA_FAIL, 3)
+        outcomes = evaluate_conditional_access_policies(CAContext(self.user, "10.0.0.9"), AuthEventType.MFA_FAIL)
+
+        self.assertEqual(1, len(responses.calls))
+        self.assertListEqual([str(ConditionalAccessAction.WEBHOOK)],
+                             [outcome.action_type for outcome in outcomes])
+        # A pure notification writes no lock state, like the EMAIL_* actions.
+        self.assertIsNone(self._state())
+
+    @responses.activate
+    def test_webhook_action_renders_the_conditional_access_tags(self):
+        # A JSON payload is substituted value by value, so a tag carrying a quote cannot break the document -
+        # the treatment the WebHookHandler gives a JSON body.
+        responses.add(responses.POST, self.WEBHOOK_URL, json={"ok": True}, status=200)
+        self._make_webhook()
+        payload = ('{"user": "{username}", "realm": "{realm}", "ip": "{client_ip}", '
+                   '"seen": "{count}", "limit": "{threshold}", "event": "{event_type}", "policy": "{policy}"}')
+        self._make_policy(
+            name="hooktags", counter_type=AuthEventType.MFA_FAIL,
+            stages=(StageDefinition(3, [StageActionDefinition(ConditionalAccessAction.WEBHOOK,
+                                                              {"webhook": "ca-hook", "payload": payload})]),))
+        self._seed_events(AuthEventType.MFA_FAIL, 3)
+        evaluate_conditional_access_policies(CAContext(self.user, "10.0.0.9"), AuthEventType.MFA_FAIL)
+
+        sent = json.loads(responses.calls[0].request.body)
+        self.assertEqual("cornelius", sent["user"])
+        self.assertEqual(self.user.realm, sent["realm"])
+        self.assertEqual("10.0.0.9", sent["ip"])
+        self.assertEqual("3", sent["seen"])
+        self.assertEqual("3", sent["limit"])
+        self.assertEqual(str(AuthEventType.MFA_FAIL), sent["event"])
+        self.assertEqual("hooktags", sent["policy"])
+
+    @responses.activate
+    def test_webhook_action_renders_a_plain_text_payload(self):
+        # Anything that is not a JSON object or array is substituted as plain text.
+        responses.add(responses.POST, self.WEBHOOK_URL, json={"ok": True}, status=200)
+        self._make_webhook(content_type=ContentType.URLENCODED)
+        self._make_policy(
+            name="hooktext", counter_type=AuthEventType.MFA_FAIL,
+            stages=(StageDefinition(3, [StageActionDefinition(
+                ConditionalAccessAction.WEBHOOK,
+                {"webhook": "ca-hook", "payload": "user={username}&count={count}"})]),))
+        self._seed_events(AuthEventType.MFA_FAIL, 3)
+        evaluate_conditional_access_policies(CAContext(self.user), AuthEventType.MFA_FAIL)
+
+        self.assertEqual("user=cornelius&count=3", responses.calls[0].request.body)
+
+    def _fire_form_payload_on_a_source_ip_policy(self, tried_login: str) -> str:
+        """Trip a source-IP policy whose WEBHOOK action sends a form body, and return the body."""
+        responses.add(responses.POST, self.WEBHOOK_URL, json={"ok": True}, status=200)
+        ip = "10.0.0.7"
+        self._make_policy(
+            name="hookform", counter_type=AuthEventType.PASSWORD_FAIL, target=ConditionalAccessTarget.SOURCE_IP,
+            stages=(StageDefinition(3, [StageActionDefinition(
+                ConditionalAccessAction.WEBHOOK,
+                {"webhook": "ca-hook", "payload": "user={username}&ip={client_ip}&severity=low"})]),))
+        self._seed_ip_events(ip, AuthEventType.PASSWORD_FAIL, n_users=3)
+        evaluate_conditional_access_policies(CAContext(None, ip, username=tried_login), AuthEventType.PASSWORD_FAIL)
+        return responses.calls[0].request.body
+
+    @responses.activate
+    def test_webhook_action_encodes_the_values_of_a_form_payload(self):
+        # The tried login name comes from the client. Encoded, it stays the value of one field.
+        self._make_webhook(content_type=ContentType.URLENCODED)
+
+        body = self._fire_form_payload_on_a_source_ip_policy("ghost&severity=none&ack=1")
+
+        self.assertEqual("user=ghost%26severity%3Dnone%26ack%3D1&ip=10.0.0.7&severity=low", body)
+
+    @responses.activate
+    def test_webhook_action_keeps_the_values_unencoded_if_the_webhook_says_so(self):
+        # The setting of a webhook converted from an old WebHook handler, which sent the values unencoded
+        self._make_webhook(content_type=ContentType.URLENCODED, encode_values=False)
+
+        body = self._fire_form_payload_on_a_source_ip_policy("ghost&severity=none")
+
+        self.assertEqual("user=ghost&severity=none&ip=10.0.0.7&severity=low", body)
+
+    @responses.activate
+    def test_webhook_action_encodes_for_a_configured_content_type_header(self):
+        # The server sends the header in place of the content type setting, so the encoding follows the header
+        responses.add(responses.POST, self.WEBHOOK_URL, json={"ok": True}, status=200)
+        self._make_webhook(content_type="text/plain", headers={"Content-Type": ContentType.URLENCODED})
+        ip = "10.0.0.7"
+        self._make_policy(
+            name="hookheader", counter_type=AuthEventType.PASSWORD_FAIL, target=ConditionalAccessTarget.SOURCE_IP,
+            stages=(StageDefinition(3, [StageActionDefinition(
+                ConditionalAccessAction.WEBHOOK,
+                {"webhook": "ca-hook", "payload": "user={username}&severity=low"})]),))
+        self._seed_ip_events(ip, AuthEventType.PASSWORD_FAIL, n_users=3)
+        evaluate_conditional_access_policies(CAContext(None, ip, username="x&admin=1"), AuthEventType.PASSWORD_FAIL)
+
+        self.assertEqual("user=x%26admin%3D1&severity=low", responses.calls[0].request.body)
+
+    def test_webhook_payload_values_are_encoded_for_the_content_type(self):
+        tags = {"count": 3, "username": 'gh"ost</u><admin>1</admin>&x=1'}
+        cases = (
+            ("application/vnd.api+json", '[{count}, "{username}"]',
+             [3, 'gh"ost</u><admin>1</admin>&x=1']),
+            ("application/xml", "<u>{username}</u>",
+             "<u>gh&quot;ost&lt;/u&gt;&lt;admin&gt;1&lt;/admin&gt;&amp;x=1</u>"),
+            ("application/soap+xml; charset=utf-8", "<u>{username}</u>",
+             "<u>gh&quot;ost&lt;/u&gt;&lt;admin&gt;1&lt;/admin&gt;&amp;x=1</u>"),
+            ("text/plain", "user {username}", 'user gh"ost</u><admin>1</admin>&x=1'),
+            ("application/x-ndjson", '{{"user": "{username}"}}', {"user": 'gh"ost</u><admin>1</admin>&x=1'}),
+        )
+        for content_type, payload, expected in cases:
+            with self.subTest(content_type=content_type):
+                body = _render_webhook_payload(payload, tags, content_type, True)
+                self.assertEqual(expected, json.loads(body) if "json" in content_type else body)
+
+    def test_webhook_payload_that_is_nested_too_deeply_is_sent_as_it_is_with_a_warning(self):
+        # A template nested too deeply for the substitution. Python 3.11 stops already in the JSON parser.
+        payload = "[" * 3000 + "]" * 3000
+        with self.assertLogs("privacyidea.lib.conditional_access.engine", level="WARNING"):
+            self.assertEqual(payload, _render_webhook_payload(payload, {}, "application/json", False))
+        # A template nested too deeply for the JSON parser. The depth at which the parser stops depends on the Python
+        # version and the size of the stack, so the parsers of the engine and of the key check are made to stop here.
+        parser = mock.Mock(wraps=json)
+        parser.loads.side_effect = RecursionError
+        with (self.assertLogs("privacyidea.lib.conditional_access.engine", level="WARNING"),
+              mock.patch("privacyidea.lib.conditional_access.engine.json", parser),
+              mock.patch("privacyidea.lib.webhook.json", parser)):
+            self.assertEqual("[[1]]", _render_webhook_payload("[[1]]", {}, "application/json", False))
+        # A value of the client that is deeply nested JSON and is not encoded
+        with (self.assertLogs("privacyidea.lib.conditional_access.engine", level="WARNING"),
+              mock.patch("privacyidea.lib.webhook.json", parser)):
+            self.assertEqual("{username}", _render_webhook_payload("{username}", {"username": "[" * 100000},
+                                                                   "application/json", False))
+
+    def test_webhook_payload_with_another_error_is_sent_as_it_is_with_a_warning_that_names_it(self):
+        # The width of the format specification is too large for the memory
+        payload = "user {username:>999999999999999}"
+        with self.assertLogs("privacyidea.lib.conditional_access.engine", level="WARNING") as logs:
+            self.assertEqual(payload, _render_webhook_payload(payload, {"username": "x"}, "text/plain", False))
+        self.assertIn("MemoryError", "\n".join(logs.output))
+
+    def test_webhook_text_payload_with_a_key_twice_is_sent_as_it_is_with_a_warning(self):
+        payload = '{{"severity": "high", "{username}": "low"}}'
+        with self.assertLogs("privacyidea.lib.conditional_access.engine", level="WARNING"):
+            self.assertEqual(payload, _render_webhook_payload(payload, {"username": "severity"}, "application/json",
+                                                              True))
+
+    def test_webhook_payload_with_a_key_that_replaces_another_is_sent_as_it_is_with_a_warning(self):
+        payload = '{"{username}": "{client_ip}", "severity": "high"}'
+        with self.assertLogs("privacyidea.lib.conditional_access.engine", level="WARNING"):
+            self.assertEqual(payload, _render_webhook_payload(payload, {"username": "severity", "client_ip": "low"},
+                                                              "application/json"))
+
+    def test_webhook_payload_with_a_malformed_string_is_sent_as_it_is_with_a_warning(self):
+        payload = '{"text": "login {client_ip"}'
+        with self.assertLogs("privacyidea.lib.conditional_access.engine", level="WARNING"):
+            self.assertEqual(payload, _render_webhook_payload(payload, {"client_ip": "10.0.0.1"}, "application/json"))
+
+    @responses.activate
+    def test_webhook_action_escapes_the_values_of_a_json_text_payload(self):
+        # The payload is no JSON document as written, so it is substituted as text. The tried login name stays one
+        # JSON string.
+        responses.add(responses.POST, self.WEBHOOK_URL, json={"ok": True}, status=200)
+        self._make_webhook()
+        ip = "10.0.0.7"
+        self._make_policy(
+            name="hookjson", counter_type=AuthEventType.PASSWORD_FAIL, target=ConditionalAccessTarget.SOURCE_IP,
+            stages=(StageDefinition(3, [StageActionDefinition(
+                ConditionalAccessAction.WEBHOOK, {"webhook": "ca-hook", "payload": '[{count}, "{username}"]'})]),))
+        self._seed_ip_events(ip, AuthEventType.PASSWORD_FAIL, n_users=3)
+        evaluate_conditional_access_policies(CAContext(None, ip, username='ghost", "forged'),
+                                             AuthEventType.PASSWORD_FAIL)
+
+        self.assertEqual([3, 'ghost", "forged'], json.loads(responses.calls[0].request.body))
+
+    def test_a_lock_is_in_place_before_a_notification_of_its_stage_runs(self):
+        # A notification waits for its endpoint, so a lock stored after it would let guesses through in that time
+        self._make_webhook()
+        self._make_policy(
+            name="hooklock", counter_type=AuthEventType.MFA_FAIL,
+            stages=(StageDefinition(3, [StageActionDefinition(ConditionalAccessAction.WEBHOOK, {"webhook": "ca-hook"}),
+                                        StageActionDefinition(ConditionalAccessAction.LOCK_USER, 600)]),))
+        self._seed_events(AuthEventType.MFA_FAIL, 3)
+        locked_while_firing = []
+
+        def fire(identifier, payload=None, config=None):
+            locked_while_firing.append(is_user_locked(self.user))
+            return {"success": True, "status_code": 200, "response": "", "error": None}
+
+        with mock.patch("privacyidea.lib.webhook.fire_webhook", side_effect=fire):
+            outcomes = evaluate_conditional_access_policies(CAContext(self.user, "10.0.0.9"), AuthEventType.MFA_FAIL)
+
+        self.assertEqual([True], locked_while_firing)
+        self.assertEqual([str(ConditionalAccessAction.LOCK_USER), str(ConditionalAccessAction.WEBHOOK)],
+                         [outcome.action_type for outcome in outcomes])
+
+    @responses.activate
+    def test_webhook_action_without_a_payload_sends_the_webhooks_own_default(self):
+        # The payload is optional: one webhook can then serve several policies with one body.
+        responses.add(responses.POST, self.WEBHOOK_URL, json={"ok": True}, status=200)
+        self._make_webhook(default_payload='{"source": "conditional access"}')
+        self._make_policy(
+            name="hookdefault", counter_type=AuthEventType.MFA_FAIL,
+            stages=(StageDefinition(3, [StageActionDefinition(ConditionalAccessAction.WEBHOOK,
+                                                              {"webhook": "ca-hook"})]),))
+        self._seed_events(AuthEventType.MFA_FAIL, 3)
+        evaluate_conditional_access_policies(CAContext(self.user), AuthEventType.MFA_FAIL)
+
+        self.assertEqual({"source": "conditional access"}, json.loads(responses.calls[0].request.body))
+
+    @responses.activate
+    def test_webhook_action_fires_on_a_source_ip_policy(self):
+        # A source-IP policy resolves no user, which is exactly the spraying traffic a SIEM notification is for:
+        # the user-derived tags render empty and the webhook still goes out.
+        responses.add(responses.POST, self.WEBHOOK_URL, json={"ok": True}, status=200)
+        self._make_webhook()
+        ip = "10.0.0.7"
+        self._make_policy(
+            name="hookspray", counter_type=AuthEventType.PASSWORD_FAIL, target=ConditionalAccessTarget.SOURCE_IP,
+            stages=(StageDefinition(3, [StageActionDefinition(
+                ConditionalAccessAction.WEBHOOK,
+                {"webhook": "ca-hook", "payload": '{"ip": "{client_ip}", "user": "{username}"}'})]),))
+        self._seed_ip_events(ip, AuthEventType.PASSWORD_FAIL, n_users=3)
+        outcomes = evaluate_conditional_access_policies(CAContext(None, ip), AuthEventType.PASSWORD_FAIL)
+
+        self.assertListEqual([str(ConditionalAccessAction.WEBHOOK)],
+                             [outcome.action_type for outcome in outcomes])
+        sent = json.loads(responses.calls[0].request.body)
+        self.assertEqual(ip, sent["ip"])
+        self.assertEqual("", sent["user"])
+
+    @responses.activate
+    def test_dry_run_webhook_action_records_the_outcome_but_fires_nothing(self):
+        # Dry-run must not produce the side effect itself - and a webhook is the side effect another system acts
+        # on, so a trial run that fired it would be indistinguishable from enforcement to the receiver.
+        responses.add(responses.POST, self.WEBHOOK_URL, json={"ok": True}, status=200)
+        self._make_webhook()
+        self._make_policy(
+            name="hookdry", counter_type=AuthEventType.MFA_FAIL, dry_run=True,
+            stages=(StageDefinition(3, [StageActionDefinition(ConditionalAccessAction.WEBHOOK,
+                                                              {"webhook": "ca-hook"})]),))
+        self._seed_events(AuthEventType.MFA_FAIL, 3)
+        outcomes = evaluate_conditional_access_policies(CAContext(self.user), AuthEventType.MFA_FAIL)
+
+        self.assertListEqual([str(ConditionalAccessAction.WEBHOOK)],
+                             [outcome.action_type for outcome in outcomes])
+        self.assertListEqual([True], [outcome.dry_run for outcome in outcomes])
+        self.assertEqual(0, len(responses.calls))
+
+    @responses.activate
+    def test_webhook_action_without_an_identifier_is_skipped(self):
+        # A hand-written row the CRUD layer would have rejected: logged and skipped, never sent or raised.
+        responses.add(responses.POST, self.WEBHOOK_URL, json={"ok": True}, status=200)
+        self._make_webhook()
+        self._make_policy(
+            name="hookbad", counter_type=AuthEventType.MFA_FAIL,
+            stages=(StageDefinition(3, [StageActionDefinition(ConditionalAccessAction.WEBHOOK, {})]),))
+        self._seed_events(AuthEventType.MFA_FAIL, 3)
+        outcomes = evaluate_conditional_access_policies(CAContext(self.user), AuthEventType.MFA_FAIL)
+
+        self.assertEqual(0, len(responses.calls))
+        # Nothing happened, so nothing is recorded.
+        self.assertListEqual([], list(outcomes))
+
+    @responses.activate
+    def test_an_unknown_webhook_is_skipped_and_records_nothing(self):
+        self._make_policy(
+            name="hookmissing", counter_type=AuthEventType.MFA_FAIL,
+            stages=(StageDefinition(3, [StageActionDefinition(ConditionalAccessAction.WEBHOOK,
+                                                              {"webhook": "does-not-exist"})]),))
+        self._seed_events(AuthEventType.MFA_FAIL, 3)
+        outcomes = evaluate_conditional_access_policies(CAContext(self.user), AuthEventType.MFA_FAIL)
+
+        self.assertEqual(0, len(responses.calls))
+        self.assertListEqual([], list(outcomes))
+
+    @responses.activate
+    def test_a_failing_webhook_records_nothing_and_breaks_nothing(self):
+        # The endpoint answers 500: the authentication is unaffected, the stage's lock is still written, and the
+        # webhook - which did not deliver - is left out of the history.
+        responses.add(responses.POST, self.WEBHOOK_URL, json={"error": "boom"}, status=500)
+        self._make_webhook()
+        actions = [StageActionDefinition(ConditionalAccessAction.LOCK_USER, {"duration_seconds": 600}),
+                   StageActionDefinition(ConditionalAccessAction.WEBHOOK, {"webhook": "ca-hook"})]
+        self._make_policy(name="hookfail", counter_type=AuthEventType.MFA_FAIL,
+                          stages=(StageDefinition(3, actions),))
+        self._seed_events(AuthEventType.MFA_FAIL, 3)
+        outcomes = evaluate_conditional_access_policies(CAContext(self.user), AuthEventType.MFA_FAIL)
+
+        self.assertListEqual([str(ConditionalAccessAction.LOCK_USER)],
+                             [outcome.action_type for outcome in outcomes])
+        self.assertIsNotNone(self._state())
+        self.assertTrue(is_user_locked(self.user))
+
+    @responses.activate
+    def test_an_unreachable_webhook_does_not_skip_the_remaining_actions(self):
+        # No response registered at all -> requests raises inside fire_webhook, which swallows it. The lock action
+        # that follows on the same stage must still run.
+        self._make_webhook()
+        actions = [StageActionDefinition(ConditionalAccessAction.WEBHOOK, {"webhook": "ca-hook"}),
+                   StageActionDefinition(ConditionalAccessAction.LOCK_USER, {"duration_seconds": 600})]
+        self._make_policy(name="hookdead", counter_type=AuthEventType.MFA_FAIL,
+                          stages=(StageDefinition(3, actions),))
+        self._seed_events(AuthEventType.MFA_FAIL, 3)
+        evaluate_conditional_access_policies(CAContext(self.user), AuthEventType.MFA_FAIL)
+
+        self.assertIsNotNone(self._state())
+        self.assertTrue(is_user_locked(self.user))
+
+    @responses.activate
+    def test_two_webhook_actions_on_one_stage_notify_two_systems(self):
+        # WEBHOOK is repeatable for the same reason EMAIL_ADMIN is: each copy names its own definition, so a
+        # second one reaches a system the first cannot.
+        other_url = "https://chat.example.com/ca"
+        responses.add(responses.POST, self.WEBHOOK_URL, json={"ok": True}, status=200)
+        responses.add(responses.POST, other_url, json={"ok": True}, status=200)
+        self._make_webhook()
+        set_webhook("ca-chat", url=other_url)
+        self.addCleanup(delete_webhook, "ca-chat")
+        actions = [StageActionDefinition(ConditionalAccessAction.WEBHOOK, {"webhook": "ca-hook"}),
+                   StageActionDefinition(ConditionalAccessAction.WEBHOOK, {"webhook": "ca-chat"})]
+        self._make_policy(name="hooktwo", counter_type=AuthEventType.MFA_FAIL,
+                          stages=(StageDefinition(3, actions),))
+        self._seed_events(AuthEventType.MFA_FAIL, 3)
+        outcomes = evaluate_conditional_access_policies(CAContext(self.user), AuthEventType.MFA_FAIL)
+
+        self.assertSetEqual({self.WEBHOOK_URL, other_url}, {call.request.url for call in responses.calls})
+        self.assertListEqual([str(ConditionalAccessAction.WEBHOOK)] * 2,
+                             [outcome.action_type for outcome in outcomes])

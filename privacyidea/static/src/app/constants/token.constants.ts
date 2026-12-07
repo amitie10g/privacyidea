@@ -17,6 +17,8 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  **/
 
+export const DEFAULT_OTP_LENGTH = "DefaultOtpLen";
+
 // TOTP Token
 export const TOTP_HASHLIB = "totp.hashlib";
 export const TOTP_OTP_LENGTH = "totp.otplen";
@@ -29,7 +31,6 @@ export const HOTP_OTP_LENGTH = "hotp.otplen";
 
 // Daypassword Token
 export const DAYPASSWORD_HASHLIB = "daypassword.hashlib";
-export const DAYPASSWORD_OTP_LENGTH = "daypassword.otplen";
 export const DAYPASSWORD_TIME_STEP = "daypassword.timeStep";
 
 // SMS Token

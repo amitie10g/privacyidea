@@ -16,10 +16,12 @@
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  **/
-import { signal } from "@angular/core";
+import { signal, Type, WritableSignal } from "@angular/core";
 import { ComponentFixture, TestBed } from "@angular/core/testing";
 
-import { provideHttpClient } from "@angular/common/http";
+import { HttpErrorResponse, provideHttpClient } from "@angular/common/http";
+import { PiResponse } from "@app/app.component";
+import { loadedEnrollmentPolicies } from "./enrollment-policy-values";
 import { HttpTestingController, provideHttpClientTesting } from "@angular/common/http/testing";
 import {
   EnrollmentResponse,
@@ -27,6 +29,7 @@ import {
   TokenEnrollmentData
 } from "@app/mappers/token-api-payload/_token-api-payload.mapper";
 import { ENROLLMENT_CANCELLED } from "@components/token/token-enrollment/token-enrollment.constants";
+import { ContainerCreateDialogComponent } from "@components/container/container-create-dialog/container-create-dialog.component";
 import { TokenCompleteEnrollmentComponent } from "@components/token/token-enrollment/token-complete-enrollment/token-complete-enrollment.component";
 import { TokenEnrollmentLastStepDialogComponent } from "@components/token/token-enrollment/token-enrollment-last-step-dialog/token-enrollment-last-step-dialog.component";
 import { TokenVerifyEnrollmentComponent } from "@components/token/token-enrollment/token-verify-enrollment/token-verify-enrollment.component";
@@ -40,14 +43,23 @@ import { LocalService } from "@services/local/local.service";
 import { NotificationService } from "@services/notification/notification.service";
 import { PendingChangesService } from "@services/pending-changes/pending-changes.service";
 import { RealmService } from "@services/realm/realm.service";
+import { HOTP_HASHLIB } from "@constants/token.constants";
 import { SystemService } from "@services/system/system.service";
-import { EnrollTokenArguments, TokenService, TokenType } from "@services/token/token.service";
-import { UserService } from "@services/user/user.service";
+import {
+  EnrollmentPolicies,
+  EnrollmentPolicyState,
+  EnrollmentPolicyTarget,
+  EnrollTokenArguments,
+  TokenService,
+  TokenType
+} from "@services/token/token.service";
+import { UserData, UserService } from "@services/user/user.service";
 import { VersioningService } from "@services/version/version.service";
 import {
   MockContainerService,
   MockContentService,
   MockLocalService,
+  MockPiResponse,
   MockNotificationService,
   MockRealmService,
   MockSystemService,
@@ -55,10 +67,13 @@ import {
   MockUserService,
   MockVersioningService
 } from "@testing/mock-services";
+import { clearOverlays, flushFixture, pickOption, typeInto } from "@testing/enroll-form-dom";
 import { MockAuthService } from "@testing/mock-services/mock-auth-service";
 import { MockDialogService } from "@testing/mock-services/mock-dialog-service";
 import { MockPendingChangesService } from "@testing/mock-services/mock-pending-changes-service";
-import { of } from "rxjs";
+import { of, Subject, throwError } from "rxjs";
+import { EnrollTokenTypeSwitchComponent } from "@components/shared/enroll-token-type-switch/enroll-token-type-switch.component";
+import { EnrollHotpComponent } from "./enroll-hotp/enroll-hotp.component";
 import { TokenEnrollmentComponent } from "./token-enrollment.component";
 import {
   NO_QR_CODE_TOKEN_TYPES,
@@ -70,6 +85,10 @@ import { TokenEnrollmentWizardComponent } from "./token-enrollment.wizard.compon
 import { TokenEnrollmentTypeSelectorComponent } from "./token-enrollment-type-selector/token-enrollment-type-selector.component";
 import { MatTooltip } from "@angular/material/tooltip";
 import { By } from "@angular/platform-browser";
+import { UserAssignmentComponent } from "@components/token/user-assignment/user-assignment.component";
+import { HotpApiPayloadMapper } from "@app/mappers/token-api-payload/hotp-token-api-payload.mapper";
+import { AXE_TIMEOUT, axe } from "@testing/axe";
+import { DEBOUNCE_MS } from "@utils/debounce.utils";
 
 interface TokenEnrollmentComponentInternals {
   _handleEnrollmentResponse: (response: EnrollmentResponse) => void;
@@ -80,7 +99,14 @@ interface TokenEnrollmentComponentInternals {
 
 // Mock token enroll strategy
 function installStrategy(component: TokenEnrollmentComponent, strategy: unknown): void {
-  const withDefaults = strategy ? { enrollmentBlockedReason: signal(null), ...(strategy as object) } : strategy;
+  const withDefaults = strategy
+    ? {
+        enrollmentBlockedReason: signal(null),
+        fieldsInvalid: signal(false),
+        reopenDialog: signal(undefined),
+        ...(strategy as object)
+      }
+    : strategy;
   Object.defineProperty(component, "enrollSwitch", {
     value: () => ({ currentStrategy: () => withDefaults }),
     configurable: true
@@ -258,19 +284,18 @@ describe("TokenEnrollmentComponent", () => {
       );
     });
 
-    it("snacks when clickEnroll is not provided", async () => {
-      tokenService.selectedTokenType.set({ key: "hotp", name: "HOTP", info: "", text: "" });
+    it("blocks Enroll and marks form invalid when the selected type has no enrollment component", async () => {
+      tokenService.selectedTokenType.set({
+        key: "custom_plugin_type",
+        name: "Custom Type",
+        info: "",
+        text: ""
+      } as unknown as TokenType);
+      fixture.detectChanges();
+      await fixture.whenStable();
 
-      component.setPin.set("1234");
-      component.repeatPin.set("1234");
-
-      installStrategy(component, undefined);
-
-      await component.enrollToken();
-
-      expect(notificationServiceMock.warning).toHaveBeenCalledWith(
-        "Enrollment action is not available for the selected token type."
-      );
+      expect(component.enrollmentBlockedReason()).not.toBeNull();
+      expect(component.isFormInvalid()).toBe(true);
     });
 
     it("_handleEnrollmentResponse snacks when user is required but missing", () => {
@@ -352,6 +377,14 @@ describe("TokenEnrollmentComponent", () => {
       expect(blockedComponent.enrollmentBlockedReason()).toBe("no right");
     });
 
+    it("Treats the form as invalid while the token type reports invalid fields of its own", () => {
+      const fieldsComponent = TestBed.createComponent(TokenEnrollmentComponent).componentInstance;
+      installStrategy(fieldsComponent, { buildEnrollmentArgs: jest.fn(), fieldsInvalid: signal(true) });
+
+      expect(fieldsComponent.isFormInvalid()).toBe(true);
+      expect(fieldsComponent.enrollmentBlockedReason()).toBeNull();
+    });
+
     it("Hands the blocking reason to the enroll button of the type selector", () => {
       const blockedFixture = TestBed.createComponent(TokenEnrollmentComponent);
       blockedFixture.componentInstance.enrollmentBlockedReason = signal("no right");
@@ -360,6 +393,22 @@ describe("TokenEnrollmentComponent", () => {
       const selector = blockedFixture.debugElement.query(By.directive(TokenEnrollmentTypeSelectorComponent));
       expect(selector.componentInstance.enrollBlockedReason()).toBe("no right");
       expect(selector.componentInstance.formInvalid()).toBe(true);
+    });
+
+    it("Click on the wrapper of the disabled enroll button reveals field errors and does not submit", () => {
+      const blockedFixture = TestBed.createComponent(TokenEnrollmentComponent);
+      blockedFixture.componentInstance.enrollmentBlockedReason = signal("no right");
+      blockedFixture.detectChanges();
+      const instance = blockedFixture.componentInstance;
+      const revealSpy = jest.spyOn(instance, "revealFieldErrors");
+      const enrollSpy = jest.spyOn(instance, "enrollToken");
+      const button: HTMLButtonElement = blockedFixture.nativeElement.querySelector("button[type='submit']");
+
+      expect(button.disabled).toBe(true);
+      button.parentElement!.click();
+
+      expect(revealSpy).toHaveBeenCalledTimes(1);
+      expect(enrollSpy).not.toHaveBeenCalled();
     });
 
     it("Setting validity dates works", () => {
@@ -539,6 +588,22 @@ describe("TokenEnrollmentComponent", () => {
             data: expect.objectContaining({ showEnrollData: false })
           })
         );
+      });
+
+      it("passes the enrolled token type to the dialogs, not the selected one", async () => {
+        tokenService.selectedTokenType.set({ key: "hotp", name: "HOTP", info: "", text: "" });
+        const enrollmentArgsGetterFn = jest.fn().mockReturnValue({
+          data: { type: "email" },
+          mapper: jest.fn().mockReturnValue({ type: "email" }) as unknown as TokenApiPayloadMapper<TokenEnrollmentData>
+        });
+        installStrategy(component, { buildEnrollmentArgs: enrollmentArgsGetterFn });
+        tokenService.enrollToken.mockReturnValueOnce(
+          of({ result: { status: true }, detail: { serial: "PIEM0001", rollout_state: "enrolled" } })
+        );
+
+        await component.enrollToken();
+
+        expect(component.enrolledDialogData()?.tokenType).toBe("email");
       });
 
       it("Strategy with showEnrollDataInLastStep true keeps the enroll data in the last step dialog", async () => {
@@ -816,6 +881,81 @@ describe("TokenEnrollmentComponent", () => {
     });
   });
 
+  describe("policy target of a typed user", () => {
+    const targetUsers = () => tokenService.getEnrollmentPolicies.mock.calls.map((call) => call[0].user);
+    const type = (name: string) => {
+      userService.selectedUser.set({ username: name } as unknown as UserData);
+      TestBed.tick();
+    };
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+      tokenService.selectedTokenType.set({ key: "totp", name: "TOTP", info: "", text: "" });
+      TestBed.tick();
+      tokenService.getEnrollmentPolicies.mockClear();
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it("sends one policy request after five keystrokes of an unknown name", () => {
+      for (const name of ["a", "al", "ali", "alic", "alice"]) {
+        type(name);
+        jest.advanceTimersByTime(DEBOUNCE_MS - 100);
+        TestBed.tick();
+      }
+      expect(tokenService.getEnrollmentPolicies).not.toHaveBeenCalled();
+
+      jest.advanceTimersByTime(DEBOUNCE_MS);
+      TestBed.tick();
+
+      expect(targetUsers()).toEqual(["alice"]);
+    });
+
+    it("drops a pending typed name when the component is destroyed", () => {
+      type("dave");
+      fixture.destroy();
+      jest.advanceTimersByTime(DEBOUNCE_MS);
+
+      expect((component as unknown as { policyUsername: () => string }).policyUsername()).toBe("");
+    });
+
+    it("requests the policies of a user known to the user service at once", () => {
+      userService.users.set([{ username: "bob" } as unknown as UserData]);
+      type("bob");
+
+      expect(targetUsers()).toEqual(["bob"]);
+    });
+
+    it("lets an Enroll click wait for the policies of the typed name", async () => {
+      installStrategy(component, {
+        buildEnrollmentArgs: jest.fn().mockReturnValue({
+          data: { type: "totp" },
+          mapper: jest.fn().mockReturnValue({ type: "totp" }) as unknown as TokenApiPayloadMapper<TokenEnrollmentData>
+        })
+      });
+      tokenService.enrollToken.mockReturnValue(
+        of({ result: { status: true }, detail: { serial: "TOTP1", googleurl: { img: "", value: "" } } })
+      );
+      type("carol");
+
+      const enrolling = component.enrollToken();
+      await Promise.resolve();
+      expect(tokenService.enrollToken).not.toHaveBeenCalled();
+
+      jest.advanceTimersByTime(DEBOUNCE_MS);
+      TestBed.tick();
+      await enrolling;
+
+      expect(targetUsers()).toEqual(["carol"]);
+      expect(tokenService.enrollToken).toHaveBeenCalledTimes(1);
+      expect(tokenService.getEnrollmentPolicies.mock.invocationCallOrder[0]).toBeLessThan(
+        tokenService.enrollToken.mock.invocationCallOrder[0]
+      );
+    });
+  });
+
   describe("open/reopen dialog flows", () => {
     it("openLastStepDialog: snacks when response is null", () => {
       (component as unknown as TokenEnrollmentComponentInternals).openLastStepDialog(null);
@@ -847,6 +987,266 @@ describe("TokenEnrollmentComponent", () => {
       expect(component.enrolledDialogData()?.response).toEqual(response);
     });
 
+    describe("input reset after enrollment", () => {
+      const lastStepData = () => ({
+        response: {} as unknown as EnrollmentResponse,
+        enrollParameters: {} as unknown as EnrollTokenArguments,
+        tokenType: "hotp"
+      });
+      const fillInputs = (c: TokenEnrollmentComponent) => {
+        c.descriptionForm().controlValue.set("my token");
+        c.setPin.set("1234");
+        c.repeatPin.set("1234");
+        c.selectedStartDate.set(new Date());
+        c.selectedEndTime.set("12:00");
+      };
+      // Finishes the enrollment, which opens the last step dialog.
+      const openLastStep = (c: TokenEnrollmentComponent) =>
+        (c as unknown as TokenEnrollmentComponentInternals)._handleEnrollmentResponse({
+          detail: {}
+        } as unknown as EnrollmentResponse);
+      const strategyArgs = (type: string) =>
+        jest.fn().mockReturnValue({
+          data: { type },
+          mapper: jest.fn() as unknown as TokenApiPayloadMapper<TokenEnrollmentData>
+        });
+
+      it("resets the inputs when the last step dialog of a new enrollment opens", () => {
+        component.enrolledDialogData.set(lastStepData());
+        component["inputsResetPending"] = true;
+        fillInputs(component);
+        const generation = component["inputsGeneration"]();
+
+        openLastStep(component);
+
+        expect(component.description()).toBe("");
+        expect(component.setPin()).toBe("");
+        expect(component.repeatPin()).toBe("");
+        expect(component.selectedStartDate()).toBeNull();
+        expect(component.selectedEndTime()).toBe("23:59");
+        expect(component.isDirty()).toBe(false);
+        expect(component["inputsGeneration"]()).toBe(generation + 1);
+      });
+
+      it("keeps the inputs for the next token when the last step dialog is reopened", () => {
+        component.enrolledDialogData.set(lastStepData());
+        component["inputsResetPending"] = true;
+        openLastStep(component);
+        fillInputs(component);
+        const generation = component["inputsGeneration"]();
+
+        openLastStep(component);
+
+        expect(component.description()).toBe("my token");
+        expect(component.setPin()).toBe("1234");
+        expect(component["inputsGeneration"]()).toBe(generation);
+      });
+
+      it("registers the unsaved-changes guard again for the next token", () => {
+        component.enrolledDialogData.set(lastStepData());
+        component["inputsResetPending"] = true;
+        (pendingChangesService.registerHasChanges as jest.Mock).mockClear();
+
+        openLastStep(component);
+
+        expect(pendingChangesService.registerHasChanges).toHaveBeenCalledTimes(1);
+        const hasChanges = (pendingChangesService.registerHasChanges as jest.Mock).mock.calls[0][0] as () => boolean;
+        expect(hasChanges()).toBe(false);
+        component.descriptionForm().controlValue.set("next token");
+        expect(hasChanges()).toBe(true);
+      });
+
+      it("keeps the container but does not report it as an unsaved change", () => {
+        component.enrolledDialogData.set(lastStepData());
+        component["inputsResetPending"] = true;
+        component.selectedContainerForm().controlValue.set("CONT-7");
+        expect(component.selectedContainerForm().dirty()).toBe(true);
+
+        openLastStep(component);
+
+        expect(component.selectedContainer()).toBe("CONT-7");
+        expect(component.isDirty()).toBe(false);
+      });
+
+      it("does not reset after a cancelled enrollment", () => {
+        component["inputsResetPending"] = true;
+        component.resetEnrollment();
+        component.enrolledDialogData.set(lastStepData());
+        fillInputs(component);
+
+        openLastStep(component);
+
+        expect(component.description()).toBe("my token");
+      });
+
+      it("resets the inputs in self service", () => {
+        const selfComponent = TestBed.createComponent(TokenEnrollmentSelfServiceComponent).componentInstance;
+        selfComponent.enrolledDialogData.set(lastStepData());
+        selfComponent["inputsResetPending"] = true;
+        fillInputs(selfComponent);
+
+        openLastStep(selfComponent);
+
+        expect(dialogServiceMock.openDialog).toHaveBeenCalled();
+        expect(selfComponent.description()).toBe("");
+        expect(selfComponent.setPin()).toBe("");
+      });
+
+      it("keeps the inputs in the wizard", () => {
+        const wizardComponent = TestBed.createComponent(TokenEnrollmentWizardComponent).componentInstance;
+        wizardComponent.enrolledDialogData.set(lastStepData());
+        wizardComponent["inputsResetPending"] = true;
+        fillInputs(wizardComponent);
+        const generation = wizardComponent["inputsGeneration"]();
+
+        openLastStep(wizardComponent);
+
+        expect(dialogServiceMock.openDialog).toHaveBeenCalled();
+        expect(wizardComponent.description()).toBe("my token");
+        expect(wizardComponent.setPin()).toBe("1234");
+        expect(wizardComponent["inputsGeneration"]()).toBe(generation);
+      });
+
+      it("keeps a value picked in the wizard over a later preset after the enrollment", () => {
+        const wizardFixture = TestBed.createComponent(TokenEnrollmentWizardComponent);
+        wizardFixture.detectChanges();
+        httpTestingController.match(() => true).forEach((req) => req.flush(""));
+        const wizardComponent = wizardFixture.componentInstance;
+        const hotp = () =>
+          wizardFixture.debugElement.query(By.directive(EnrollHotpComponent)).componentInstance as EnrollHotpComponent;
+        // The pick equals the preset, so only the chosen flag keeps it.
+        // The wizard renders no hotp fields, so the test calls what the field's selectionChange calls.
+        hotp()["hashAlgorithmChosen"].set(true);
+        TestBed.tick();
+        wizardComponent.enrolledDialogData.set(lastStepData());
+        wizardComponent["inputsResetPending"] = true;
+
+        openLastStep(wizardComponent);
+        (TestBed.inject(SystemService) as unknown as MockSystemService).systemConfig.set({
+          [HOTP_HASHLIB]: "sha256"
+        });
+        wizardFixture.detectChanges();
+        TestBed.tick();
+
+        expect(hotp().hashAlgorithm()).toBe("sha1");
+      });
+
+      it("resets the inputs at once when the push step stops in clientwait", async () => {
+        tokenService.selectedTokenType.set({ key: "push", name: "Push", info: "", text: "" });
+        const enrolledResponse = {
+          result: { status: true },
+          detail: { serial: "PIPU0002", rollout_state: "enrolled" }
+        } as unknown as EnrollmentResponse;
+        const reopenAction = jest.fn().mockResolvedValue(enrolledResponse);
+        installStrategy(component, {
+          buildEnrollmentArgs: strategyArgs("push"),
+          onEnrollmentResponse: jest.fn().mockResolvedValue(null),
+          reopenDialog: signal(reopenAction)
+        });
+        tokenService.enrollToken.mockReturnValueOnce(
+          of({ result: { status: true }, detail: { serial: "PIPU0002", rollout_state: "clientwait" } })
+        );
+        component.descriptionForm().controlValue.set("first token");
+        const generation = component["inputsGeneration"]();
+        (pendingChangesService.registerHasChanges as jest.Mock).mockClear();
+
+        await component.enrollToken();
+
+        expect(dialogServiceMock.openDialog).not.toHaveBeenCalled();
+        expect(component.description()).toBe("");
+        // The type-specific component stays, because it holds the reopen action.
+        expect(component["inputsGeneration"]()).toBe(generation);
+        expect(pendingChangesService.registerHasChanges).toHaveBeenCalledTimes(1);
+      });
+
+      it("keeps the inputs for the next token when a push enrollment finishes on reopen", async () => {
+        tokenService.selectedTokenType.set({ key: "push", name: "Push", info: "", text: "" });
+        const enrolledResponse = {
+          result: { status: true },
+          detail: { serial: "PIPU0003", rollout_state: "enrolled" }
+        } as unknown as EnrollmentResponse;
+        const reopenAction = jest.fn().mockResolvedValue(enrolledResponse);
+        const reopenDialog = signal<jest.Mock | undefined>(reopenAction);
+        installStrategy(component, {
+          buildEnrollmentArgs: strategyArgs("push"),
+          onEnrollmentResponse: jest.fn().mockResolvedValue(null),
+          reopenDialog
+        });
+        tokenService.enrollToken.mockReturnValueOnce(
+          of({ result: { status: true }, detail: { serial: "PIPU0003", rollout_state: "clientwait" } })
+        );
+        await component.enrollToken();
+        component.descriptionForm().controlValue.set("next token");
+        component.setPin.set("5678");
+        component.repeatPin.set("5678");
+
+        await component.reopenEnrollmentDialog();
+
+        expect(reopenAction).toHaveBeenCalledTimes(1);
+        expect(dialogServiceMock.openDialog).toHaveBeenCalledWith(
+          expect.objectContaining({ component: TokenEnrollmentLastStepDialogComponent })
+        );
+        expect(component.description()).toBe("next token");
+        expect(component.setPin()).toBe("5678");
+
+        // The next reopen shows the last step dialog and does not poll again.
+        dialogServiceMock.openDialog.mockClear();
+        expect(reopenDialog()).toBeUndefined();
+        await component.reopenEnrollmentDialog();
+        expect(reopenAction).toHaveBeenCalledTimes(1);
+        expect(dialogServiceMock.openDialog).toHaveBeenCalledWith(
+          expect.objectContaining({ component: TokenEnrollmentLastStepDialogComponent })
+        );
+      });
+
+      it("resets the inputs when the verify dialog closes before the verification", async () => {
+        installStrategy(component, { buildEnrollmentArgs: strategyArgs("hotp") });
+        tokenService.enrollToken.mockReturnValueOnce(
+          of({ result: { status: true }, detail: { serial: "OATH0003", verify: { message: "Enter OTP" } } })
+        );
+        const dialogRef = new MockMatDialogRef();
+        dialogRef.afterClosed.mockReturnValue(of(undefined));
+        dialogServiceMock.openDialog.mockReturnValue(dialogRef);
+        component.descriptionForm().controlValue.set("first token");
+        const generation = component["inputsGeneration"]();
+
+        await component.enrollToken();
+
+        expect(dialogServiceMock.openDialog).toHaveBeenCalledWith(
+          expect.objectContaining({ component: TokenVerifyEnrollmentComponent })
+        );
+        expect(component.description()).toBe("");
+        // No reopen action depends on the HOTP inputs, so they are created anew.
+        expect(component["inputsGeneration"]()).toBe(generation + 1);
+        expect(component.enrolledDialogData()).not.toBeNull();
+      });
+
+      it("drops the reopen action of the enrolled token with the recreated type-specific inputs", async () => {
+        const strategyBefore = component["enrollSwitch"]()?.currentStrategy();
+        expect(strategyBefore).toBeDefined();
+        const staleReopenAction = jest.fn();
+        strategyBefore!.reopenDialog.set(staleReopenAction);
+        component.enrolledDialogData.set(lastStepData());
+        component["inputsResetPending"] = true;
+
+        openLastStep(component);
+        fixture.detectChanges();
+
+        const strategyAfter = component["enrollSwitch"]()?.currentStrategy();
+        expect(strategyAfter).toBeDefined();
+        expect(strategyAfter).not.toBe(strategyBefore);
+        expect(strategyAfter!.reopenDialog()).toBeUndefined();
+
+        dialogServiceMock.openDialog.mockClear();
+        await component.reopenEnrollmentDialog();
+
+        expect(staleReopenAction).not.toHaveBeenCalled();
+        expect(dialogServiceMock.openDialog).toHaveBeenCalledWith(
+          expect.objectContaining({ component: TokenEnrollmentLastStepDialogComponent })
+        );
+      });
+    });
+
     it("reopenEnrollmentDialog: uses reopen function when provided", () => {
       const fn = jest.fn().mockReturnValue(of(null));
       installStrategy(component, { reopenDialog: () => fn });
@@ -862,8 +1262,7 @@ describe("TokenEnrollmentComponent", () => {
         buildEnrollmentArgs: jest.fn().mockReturnValue({
           data: { type: "totp" },
           mapper: jest.fn() as unknown as TokenApiPayloadMapper<TokenEnrollmentData>
-        }),
-        reopenDialog: () => undefined
+        })
       });
       const enrollResponse = {
         result: { status: true },
@@ -912,6 +1311,44 @@ describe("TokenEnrollmentComponent", () => {
     });
   });
 
+  describe("openContainerCreateDialog()", () => {
+    it("passes the selected user to the dialog and preselects the created container", () => {
+      userService.selectedUser.set({ username: "alice" } as unknown as UserData);
+      userService.selectedUserRealm.set("realm1");
+
+      (component as unknown as { openContainerCreateDialog: () => void }).openContainerCreateDialog();
+
+      expect(dialogServiceMock.openDialog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          component: ContainerCreateDialogComponent,
+          data: { username: "alice", userRealm: "realm1", checkUserAssignment: true }
+        })
+      );
+      const dialogRef = dialogServiceMock.openDialog.mock.results[0].value as MockMatDialogRef<unknown, string>;
+      dialogRef.close("CONT-NEW");
+
+      expect(component.selectedContainer()).toBe("CONT-NEW");
+      expect(component.isDirty()).toBe(true);
+    });
+
+    it("passes no user to the dialog when none is selected and keeps the selection on cancel", () => {
+      userService.selectedUser.set(null);
+      component.selectedContainer.set("CONT-OLD");
+
+      (component as unknown as { openContainerCreateDialog: () => void }).openContainerCreateDialog();
+
+      expect(dialogServiceMock.openDialog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: { username: undefined, userRealm: undefined, checkUserAssignment: true }
+        })
+      );
+      const dialogRef = dialogServiceMock.openDialog.mock.results[0].value as MockMatDialogRef<unknown, string>;
+      dialogRef.close(undefined);
+
+      expect(component.selectedContainer()).toBe("CONT-OLD");
+    });
+  });
+
   describe("ngOnInit subscriptions", () => {
     it("selectedContainer signal updates containerService.selectedContainer", () => {
       const containers = TestBed.inject(ContainerService) as unknown as MockContainerService;
@@ -950,6 +1387,19 @@ describe("TokenEnrollmentComponent", () => {
         environment.proxyUrl + "/static/public/customize/token-enrollment.wizard.pre.bottom.html"
       );
       req2.flush("");
+    });
+
+    it("requests the policies of the type it enrolls, not of the selected one", () => {
+      authServiceMock.authData.set({ ...authServiceMock.authData()!, default_tokentype: "totp" });
+      tokenService.selectedTokenType.set({ key: "hotp", name: "HOTP", info: "", text: "" });
+      tokenService.getEnrollmentPolicies.mockClear();
+
+      wizardFixture.detectChanges();
+      TestBed.tick();
+      httpTestingController.match(() => true).forEach((req) => req.flush(""));
+
+      expect(tokenService.getEnrollmentPolicies).toHaveBeenCalledWith(expect.objectContaining({ type: "totp" }));
+      expect(tokenService.getEnrollmentPolicies).not.toHaveBeenCalledWith(expect.objectContaining({ type: "hotp" }));
     });
 
     it("disables the enroll button and shows the blocking reason on it", () => {
@@ -1024,6 +1474,25 @@ describe("TokenEnrollmentComponent", () => {
         req2.flush("");
       });
 
+      // A new target makes the wizard load the enrollment policies again.
+      const loadPoliciesRequiringDescription = (requireDescription: boolean, realm: string) => {
+        tokenService.getEnrollmentPolicies.mockReturnValue(
+          of(
+            MockPiResponse.fromValue<EnrollmentPolicies>({
+              defaults: {},
+              "2step": null,
+              force_server_generate: false,
+              sms_gateways: [],
+              require_description: requireDescription
+            })
+          )
+        );
+        userService.selectedUserRealm.set(realm);
+        // A user of the user list is applied to the policy target without the typing delay.
+        userService.users.set([{ username: "wizard-user" } as unknown as UserData]);
+        userService.selectedUser.set({ username: "wizard-user" } as unknown as UserData);
+      };
+
       it("description form reports required error when description is required and empty", () => {
         authServiceMock.authData.set({
           ...authServiceMock.authData()!,
@@ -1031,6 +1500,7 @@ describe("TokenEnrollmentComponent", () => {
           token_wizard: true,
           default_tokentype: "hotp"
         });
+        loadPoliciesRequiringDescription(true, "wizard-realm-1");
         wizardFixture.detectChanges();
         expect(wizardComponent.descriptionRequired()).toBe(true);
         wizardComponent.description.set("");
@@ -1051,6 +1521,7 @@ describe("TokenEnrollmentComponent", () => {
           token_wizard: true,
           default_tokentype: "hotp"
         });
+        loadPoliciesRequiringDescription(false, "wizard-realm-2");
         wizardFixture.detectChanges();
         expect(wizardComponent.descriptionRequired()).toBe(false);
         wizardComponent.description.set("");
@@ -1073,6 +1544,7 @@ describe("TokenEnrollmentComponent", () => {
           token_wizard: true,
           default_tokentype: "hotp"
         });
+        loadPoliciesRequiringDescription(true, "wizard-realm-3");
         wizardFixture.detectChanges();
         expect(wizardFixture.nativeElement.querySelector("mat-form-field.description-form")).not.toBeNull();
 
@@ -1083,9 +1555,693 @@ describe("TokenEnrollmentComponent", () => {
           token_wizard: true,
           default_tokentype: "hotp"
         });
+        loadPoliciesRequiringDescription(false, "wizard-realm-4");
         wizardFixture.detectChanges();
         expect(wizardFixture.nativeElement.querySelector("mat-form-field.description-form")).toBeNull();
       });
+
+      it("marks the description as required when the enrollment policies require it", () => {
+        authServiceMock.authData.set({
+          ...authServiceMock.authData()!,
+          require_description: ["hotp"],
+          token_wizard: true,
+          default_tokentype: "hotp"
+        });
+        loadPoliciesRequiringDescription(true, "wizard-realm-5");
+        wizardFixture.detectChanges();
+        const field: HTMLElement = wizardFixture.nativeElement.querySelector("mat-form-field.description-form");
+        expect(field.querySelector("textarea")!.required).toBe(true);
+        expect(field.querySelector(".mat-mdc-form-field-required-marker")).not.toBeNull();
+      });
+
+      it("shows all field errors when the disabled Enroll button is clicked", () => {
+        authServiceMock.authData.set({
+          ...authServiceMock.authData()!,
+          require_description: ["hotp"],
+          token_wizard: true,
+          default_tokentype: "hotp"
+        });
+        loadPoliciesRequiringDescription(true, "wizard-realm-6");
+        wizardFixture.detectChanges();
+        const hotp = wizardFixture.debugElement.query(By.directive(EnrollHotpComponent))
+          .componentInstance as EnrollHotpComponent;
+        hotp.generateOnServer.set(false);
+        wizardFixture.detectChanges();
+
+        const button: HTMLButtonElement = wizardFixture.nativeElement.querySelector("button[type='submit']");
+        expect(button.disabled).toBe(true);
+        expect(wizardFixture.nativeElement.textContent).not.toContain("Description is required.");
+
+        // The click on the wrapper of the disabled button reveals the errors.
+        button.parentElement!.click();
+        wizardFixture.detectChanges();
+
+        expect(wizardComponent.descriptionForm().touched()).toBe(true);
+        expect(hotp.otpKeyForm().touched()).toBe(true);
+        expect(wizardFixture.nativeElement.textContent).toContain("Description is required.");
+      });
+    });
+  });
+
+  describe("enrollment policies", () => {
+    const policies: EnrollmentPolicies = {
+      defaults: { hashlib: "sha512", otplen: "8" },
+      "2step": "force",
+      force_server_generate: false,
+      sms_gateways: [],
+      require_description: false
+    };
+    // A user of the user list is applied to the policy target without the typing delay.
+    const asUser = (username: string): UserData => {
+      const user = { username } as unknown as UserData;
+      userService.users.update((users) => [...users, user]);
+      return user;
+    };
+
+    it("enrollment policies follow the selected target", () => {
+      userService.selectedUserRealm.set("realm1");
+      userService.selectedUser.set(asUser("alice"));
+      fixture.detectChanges();
+      expect(tokenService.getEnrollmentPolicies).toHaveBeenLastCalledWith(
+        expect.objectContaining({ type: "hotp", user: "alice", realm: "realm1" })
+      );
+
+      userService.selectedUserRealm.set("realm2");
+      userService.selectedUser.set(asUser("bob"));
+      fixture.detectChanges();
+      expect(tokenService.getEnrollmentPolicies).toHaveBeenLastCalledWith(
+        expect.objectContaining({ type: "hotp", user: "bob", realm: "realm2" })
+      );
+
+      tokenService.selectedTokenType.set({ key: "totp", name: "TOTP", info: "", text: "" });
+      fixture.detectChanges();
+      expect(tokenService.getEnrollmentPolicies).toHaveBeenLastCalledWith(
+        expect.objectContaining({ type: "totp", user: "bob", realm: "realm2" })
+      );
+    });
+
+    // The policies endpoint must see exactly the user and realm that POST /token/init sends for the same form state.
+    const userAssignment = () => {
+      authServiceMock.authData.set({ ...authServiceMock.authData()!, rights: ["userlist"] });
+      fixture.detectChanges();
+      return fixture.debugElement.query(By.directive(UserAssignmentComponent))
+        .componentInstance as UserAssignmentComponent;
+    };
+    const sentInitPayload = async () => {
+      const mapper = TestBed.inject(HotpApiPayloadMapper);
+      installStrategy(component, { buildEnrollmentArgs: (data: TokenEnrollmentData) => ({ data, mapper }) });
+      tokenService.enrollToken.mockClear();
+      await component.enrollToken();
+      expect(tokenService.enrollToken).toHaveBeenCalledTimes(1);
+      const args = tokenService.enrollToken.mock.calls[0][0] as EnrollTokenArguments;
+      return args.mapper.toApiPayload(args.data);
+    };
+    const lastPolicyTarget = () => tokenService.getEnrollmentPolicies.mock.calls.at(-1)![0] as EnrollmentPolicyTarget;
+
+    it("a self-service user targets the login user at once, before the user list is loaded", () => {
+      authServiceMock.authData.set({
+        ...authServiceMock.authData()!,
+        role: "user",
+        username: "selfuser",
+        realm: "selfrealm"
+      });
+      userService.selectedUser.set(null);
+      userService.selectedUserRealm.set("");
+      tokenService.getEnrollmentPolicies.mockClear();
+      fixture.detectChanges();
+
+      expect(component.enrollmentTarget()).toEqual(expect.objectContaining({ user: "selfuser", realm: "selfrealm" }));
+      expect(tokenService.getEnrollmentPolicies).toHaveBeenCalledTimes(1);
+      expect(lastPolicyTarget()).toEqual(expect.objectContaining({ user: "selfuser", realm: "selfrealm" }));
+    });
+
+    it("requests the enrollment policies without a realm when no user is selected", async () => {
+      userService.selectedUserRealm.set("passwd");
+      userService.selectedUser.set(null);
+      fixture.detectChanges();
+      userAssignment().onlyAddToRealm.set(false);
+      fixture.detectChanges();
+
+      const payload = await sentInitPayload();
+      expect(payload.user).toBeUndefined();
+      expect(payload.realm).toBeUndefined();
+
+      const target = lastPolicyTarget();
+      expect(target.user).toBeUndefined();
+      expect(target.realm).toBeUndefined();
+    });
+
+    it("requests the enrollment policies with the realm when only adding to the realm", async () => {
+      userService.selectedUserRealm.set("passwd");
+      userService.selectedUser.set(null);
+      fixture.detectChanges();
+      userAssignment().onlyAddToRealmChange(true);
+      fixture.detectChanges();
+
+      const target = lastPolicyTarget();
+      expect(target.realm).toBe("passwd");
+      expect(target.user).toBeUndefined();
+
+      const payload = await sentInitPayload();
+      expect(payload.realm).toBe("passwd");
+      expect(payload.user).toBeUndefined();
+    });
+
+    it("uses the same user and realm for the policies and the enrollment", async () => {
+      userService.selectedUserRealm.set("realm1");
+      userService.selectedUser.set(asUser("alice"));
+      fixture.detectChanges();
+
+      const target = lastPolicyTarget();
+      const payload = await sentInitPayload();
+      expect(target.user).toBe("alice");
+      expect(target.realm).toBe("realm1");
+      expect({ user: target.user, realm: target.realm }).toEqual({ user: payload.user, realm: payload.realm });
+    });
+
+    describe("while the enrollment policies load", () => {
+      const startLoading = () => {
+        const response = new Subject<PiResponse<EnrollmentPolicies>>();
+        tokenService.getEnrollmentPolicies.mockReturnValue(response);
+        const freshFixture = TestBed.createComponent(TokenEnrollmentComponent);
+        const fresh = freshFixture.componentInstance;
+        freshFixture.detectChanges();
+        const buildEnrollmentArgs = jest.fn().mockReturnValue({
+          data: { type: "hotp" },
+          mapper: jest.fn().mockReturnValue({ type: "hotp" }) as unknown as TokenApiPayloadMapper<TokenEnrollmentData>
+        });
+        const markFieldsTouched = jest.fn();
+        installStrategy(fresh, { buildEnrollmentArgs, markFieldsTouched });
+        tokenService.enrollToken.mockReturnValue(
+          of({ result: { status: true }, detail: { serial: "HOTP1", googleurl: { img: "", value: "" } } })
+        );
+        const answer = (value: Partial<EnrollmentPolicies>) => {
+          response.next(MockPiResponse.fromValue<EnrollmentPolicies>({ ...policies, ...value }));
+          freshFixture.detectChanges();
+        };
+        return { fresh, freshFixture, answer, buildEnrollmentArgs, markFieldsTouched };
+      };
+
+      it("does not look blocked or invalid", () => {
+        const { fresh } = startLoading();
+        expect(fresh.enrollmentPoliciesLoading()).toBe(true);
+        expect(fresh.enrollmentBlockedReason()).toBeNull();
+        expect(fresh.isFormInvalid()).toBe(false);
+      });
+
+      it("enrolls after the response when the form is valid with the new policies", async () => {
+        const { fresh, answer, buildEnrollmentArgs } = startLoading();
+        const result = fresh.enrollToken();
+        await Promise.resolve();
+        expect(tokenService.enrollToken).not.toHaveBeenCalled();
+        expect(buildEnrollmentArgs).not.toHaveBeenCalled();
+
+        answer({ require_description: false });
+        await result;
+        expect(tokenService.enrollToken).toHaveBeenCalledTimes(1);
+      });
+
+      it("checks the policy state once while waiting for the response instead of re-checking in a loop", async () => {
+        const { fresh, answer } = startLoading();
+        const loadingChecks = jest.spyOn(fresh, "enrollmentPoliciesLoading");
+        const result = fresh.enrollToken();
+        for (let i = 0; i < 50; i++) {
+          await Promise.resolve();
+        }
+        const checksWhileWaiting = loadingChecks.mock.calls.length;
+
+        // Answer before asserting, so that a wait loop spinning in microtasks ends instead of hanging the worker.
+        answer({});
+        await result;
+        expect(checksWhileWaiting).toBe(1);
+        expect(tokenService.enrollToken).toHaveBeenCalledTimes(1);
+      });
+
+      it("does not enroll and reveals the errors when the new policies make the form invalid", async () => {
+        const { fresh, answer, markFieldsTouched } = startLoading();
+        fresh.description.set("");
+        const result = fresh.enrollToken();
+        await Promise.resolve();
+
+        answer({ require_description: true });
+        expect(await result).toBe(false);
+        expect(tokenService.enrollToken).not.toHaveBeenCalled();
+        expect(fresh.descriptionForm().touched()).toBe(true);
+        expect(markFieldsTouched).toHaveBeenCalled();
+      });
+
+      it("does not enroll when the policies cannot be determined", async () => {
+        const { fresh, freshFixture } = startLoading();
+        tokenService.getEnrollmentPolicies.mockReturnValue(throwError(() => new HttpErrorResponse({ status: 403 })));
+        userService.selectedUserRealm.set("realm1");
+        userService.selectedUser.set(asUser("alice"));
+        freshFixture.detectChanges();
+        expect(await fresh.enrollToken()).toBe(false);
+        expect(tokenService.enrollToken).not.toHaveBeenCalled();
+      });
+    });
+
+    it("keeps the previous policies visible while those of a new target load", () => {
+      const next = new Subject<PiResponse<EnrollmentPolicies>>();
+      tokenService.getEnrollmentPolicies.mockReturnValueOnce(
+        of(MockPiResponse.fromValue<EnrollmentPolicies>({ ...policies, "2step": "allow" }))
+      );
+      const freshFixture = TestBed.createComponent(TokenEnrollmentComponent);
+      const fresh = freshFixture.componentInstance;
+      freshFixture.detectChanges();
+      expect(fresh.enrollmentPolicyState().state).toBe("loaded");
+
+      tokenService.getEnrollmentPolicies.mockReturnValue(next);
+      userService.selectedUserRealm.set("realm1");
+      userService.selectedUser.set(asUser("alice"));
+      freshFixture.detectChanges();
+
+      expect(fresh.enrollmentPoliciesLoading()).toBe(true);
+      const state = fresh.enrollmentPolicyState();
+      expect(loadedEnrollmentPolicies(state)?.["2step"]).toBe("allow");
+      expect(state.state).toBe("pending");
+    });
+
+    it("does not show the policies of the previous token type while those of the new type load", () => {
+      const next = new Subject<PiResponse<EnrollmentPolicies>>();
+      tokenService.selectedTokenType.set({ key: "hotp", name: "HOTP", info: "", text: "" });
+      tokenService.getEnrollmentPolicies.mockReturnValueOnce(
+        of(MockPiResponse.fromValue<EnrollmentPolicies>({ ...policies, defaults: { hashlib: "sha512" } }))
+      );
+      const freshFixture = TestBed.createComponent(TokenEnrollmentComponent);
+      const fresh = freshFixture.componentInstance;
+      freshFixture.detectChanges();
+      expect(loadedEnrollmentPolicies(fresh.enrollmentPolicyState())?.defaults.hashlib).toBe("sha512");
+
+      tokenService.getEnrollmentPolicies.mockReturnValue(next);
+      tokenService.selectedTokenType.set({ key: "totp", name: "TOTP", info: "", text: "" });
+      freshFixture.detectChanges();
+
+      const state = fresh.enrollmentPolicyState();
+      expect(state.state).toBe("pending");
+      expect(loadedEnrollmentPolicies(state)).toBeNull();
+    });
+
+    it("blocks Enroll with the policy error", () => {
+      const message = "There are policies with conflicting actions: ['a', 'b']";
+      tokenService.getEnrollmentPolicies.mockReturnValue(
+        throwError(
+          () =>
+            new HttpErrorResponse({ status: 403, error: { result: { status: false, error: { code: 303, message } } } })
+        )
+      );
+      const freshFixture = TestBed.createComponent(TokenEnrollmentComponent);
+      const fresh = freshFixture.componentInstance;
+      freshFixture.detectChanges();
+
+      expect(fresh.enrollmentBlockedReason()).toContain(message);
+      expect(fresh.isFormInvalid()).toBe(true);
+      expect(freshFixture.nativeElement.textContent).toContain(message);
+    });
+
+    describe("policy error as alert", () => {
+      const message = "There are policies with conflicting actions: ['a', 'b']";
+      const failPolicies = () =>
+        tokenService.getEnrollmentPolicies.mockReturnValue(
+          throwError(
+            () =>
+              new HttpErrorResponse({
+                status: 403,
+                error: { result: { status: false, error: { code: 303, message } } }
+              })
+          )
+        );
+      const alertOf = (element: HTMLElement) => element.querySelector("p.inline-warning[role=alert]");
+
+      it("announces the error on the admin page", () => {
+        failPolicies();
+        const adminFixture = TestBed.createComponent(TokenEnrollmentComponent);
+        adminFixture.detectChanges();
+
+        expect(alertOf(adminFixture.nativeElement)?.textContent).toContain(message);
+      });
+
+      it("announces the error in self service", () => {
+        failPolicies();
+        const selfFixture = TestBed.createComponent(TokenEnrollmentSelfServiceComponent);
+        selfFixture.detectChanges();
+
+        expect(alertOf(selfFixture.nativeElement)?.textContent).toContain(message);
+      });
+
+      it("shows and announces the error in the wizard", () => {
+        failPolicies();
+        const wizardFixture = TestBed.createComponent(TokenEnrollmentWizardComponent);
+        wizardFixture.detectChanges();
+        httpTestingController.match(() => true).forEach((req) => req.flush(""));
+
+        expect(alertOf(wizardFixture.nativeElement)?.textContent).toContain(message);
+      });
+    });
+
+    it("passes the blocked reason to the type selector", () => {
+      tokenService.getEnrollmentPolicies.mockReturnValue(throwError(() => new HttpErrorResponse({ status: 403 })));
+      const selfFixture = TestBed.createComponent(TokenEnrollmentSelfServiceComponent);
+      selfFixture.detectChanges();
+
+      const selector = selfFixture.debugElement.query(By.directive(TokenEnrollmentTypeSelectorComponent))
+        .componentInstance as TokenEnrollmentTypeSelectorComponent;
+      expect(selector.enrollBlockedReason()).not.toBeNull();
+      expect(selector.enrollBlockedReason()).toBe(selfFixture.componentInstance.enrollmentBlockedReason());
+    });
+
+    it("requires the description from the enrollment policies", () => {
+      const descriptionFormFor = (requireDescription: boolean) => {
+        tokenService.getEnrollmentPolicies.mockReturnValue(
+          of(MockPiResponse.fromValue<EnrollmentPolicies>({ ...policies, require_description: requireDescription }))
+        );
+        const freshFixture = TestBed.createComponent(TokenEnrollmentComponent);
+        const fresh = freshFixture.componentInstance;
+        freshFixture.detectChanges();
+        fresh.description.set("");
+        freshFixture.detectChanges();
+        return fresh.descriptionForm();
+      };
+
+      authServiceMock.authData.set({ ...authServiceMock.authData()!, require_description: [] });
+      expect(descriptionFormFor(true).valid()).toBe(false);
+
+      authServiceMock.authData.set({ ...authServiceMock.authData()!, require_description: ["hotp"] });
+      expect(descriptionFormFor(false).valid()).toBe(true);
+    });
+
+    const renderWithPolicies = <C extends TokenEnrollmentComponent>(
+      componentType: Type<C>,
+      overrides: Partial<EnrollmentPolicies>
+    ): ComponentFixture<C> => {
+      tokenService.getEnrollmentPolicies.mockReturnValue(
+        of(MockPiResponse.fromValue<EnrollmentPolicies>({ ...policies, ...overrides }))
+      );
+      const freshFixture = TestBed.createComponent(componentType);
+      freshFixture.detectChanges();
+      return freshFixture;
+    };
+    const descriptionField = (root: HTMLElement): HTMLElement =>
+      Array.from(root.querySelectorAll<HTMLElement>("mat-form-field")).find(
+        (field) => field.querySelector("mat-label")?.textContent?.trim() === "Description"
+      )!;
+    const variants: [string, Type<TokenEnrollmentComponent>][] = [
+      ["admin", TokenEnrollmentComponent],
+      ["self-service", TokenEnrollmentSelfServiceComponent]
+    ];
+
+    it("does not notify or throw when the disabled Enroll button is clicked for passkey", () => {
+      tokenService.selectedTokenType.set({ key: "passkey", name: "Passkey", info: "", text: "" });
+      const freshFixture = renderWithPolicies(TokenEnrollmentComponent, { require_description: true });
+      const fresh = freshFixture.componentInstance;
+      notificationServiceMock.error.mockClear();
+
+      const button: HTMLButtonElement = freshFixture.nativeElement.querySelector("button[type='submit']");
+      expect(button.disabled).toBe(true);
+      expect(() => fresh.revealFieldErrors()).not.toThrow();
+      button.parentElement!.click();
+      freshFixture.detectChanges();
+
+      expect(notificationServiceMock.error).not.toHaveBeenCalled();
+      expect(fresh.descriptionForm().touched()).toBe(true);
+    });
+
+    describe.each(variants)("%s", (_variant, componentType) => {
+      it("marks the description as required when the enrollment policies require it", () => {
+        const freshFixture = renderWithPolicies(componentType, { require_description: true });
+        const field = descriptionField(freshFixture.nativeElement);
+        expect(field).toBeDefined();
+        expect(field.querySelector("textarea")!.required).toBe(true);
+        expect(field.querySelector(".mat-mdc-form-field-required-marker")).not.toBeNull();
+      });
+
+      it("does not mark the description as required without the enrollment policy", () => {
+        const freshFixture = renderWithPolicies(componentType, { require_description: false });
+        const field = descriptionField(freshFixture.nativeElement);
+        expect(field).toBeDefined();
+        expect(field.querySelector("textarea")!.required).toBe(false);
+        expect(field.querySelector(".mat-mdc-form-field-required-marker")).toBeNull();
+      });
+
+      it("shows all field errors when the disabled Enroll button is clicked", () => {
+        const freshFixture = renderWithPolicies(componentType, { require_description: true, "2step": null });
+        const fresh = freshFixture.componentInstance;
+        const hotp = freshFixture.debugElement.query(By.directive(EnrollHotpComponent))
+          .componentInstance as EnrollHotpComponent;
+        hotp.generateOnServer.set(false);
+        fresh.setPin.set("1234");
+        freshFixture.detectChanges();
+
+        const button: HTMLButtonElement = freshFixture.nativeElement.querySelector("button[type='submit']");
+        expect(button.disabled).toBe(true);
+        expect(freshFixture.nativeElement.textContent).not.toContain("Description is required.");
+
+        // The click on the wrapper of the disabled button reveals the errors.
+        button.parentElement!.click();
+        freshFixture.detectChanges();
+
+        expect(fresh.descriptionForm().touched()).toBe(true);
+        expect(fresh.repeatPinForm().touched()).toBe(true);
+        expect(hotp.otpKeyForm().touched()).toBe(true);
+        expect(freshFixture.nativeElement.textContent).toContain("Description is required.");
+        expect(freshFixture.nativeElement.textContent).toContain("OTP key is required");
+      });
+    });
+
+    it("forwards enrollmentPolicies to the hotp component", () => {
+      const loaded: EnrollmentPolicyState = { state: "loaded", policies };
+      const switchFixture = TestBed.createComponent(EnrollTokenTypeSwitchComponent);
+      switchFixture.componentRef.setInput("tokenTypeKey", "hotp");
+      switchFixture.detectChanges();
+      const hotp = () =>
+        switchFixture.debugElement.query(By.directive(EnrollHotpComponent)).componentInstance as EnrollHotpComponent;
+      expect(hotp().enrollmentPolicies()).toEqual({ state: "unrestricted" });
+
+      switchFixture.componentRef.setInput("enrollmentPolicies", loaded);
+      switchFixture.detectChanges();
+
+      expect(hotp().enrollmentPolicies()).toEqual(loaded);
+    });
+  });
+
+  describe("bound controls", () => {
+    afterEach(clearOverlays);
+
+    const hasChanges = () => (pendingChangesService.registerHasChanges as jest.Mock).mock.calls[0][0] as () => boolean;
+    // The container input is the last clearable input, after the user filter of the assignment.
+    const container = () =>
+      Array.from(fixture.nativeElement.querySelectorAll("app-clearable-input input")).pop() as HTMLInputElement;
+    const timeInputs = () =>
+      Array.from(fixture.nativeElement.querySelectorAll("input[type=time]")) as HTMLInputElement[];
+    const errors = () =>
+      Array.from(fixture.nativeElement.querySelectorAll("mat-error")).map((el) => (el as HTMLElement).textContent);
+
+    beforeEach(async () => {
+      authServiceMock.authData.set({
+        ...authServiceMock.authData()!,
+        rights: ["userlist", "container_list", "enrollpin"]
+      });
+      // The enrollment policies of a new component require the description for hotp only.
+      tokenService.getEnrollmentPolicies.mockImplementation((target: EnrollmentPolicyTarget) =>
+        of(
+          MockPiResponse.fromValue<EnrollmentPolicies>({
+            defaults: {},
+            "2step": null,
+            force_server_generate: false,
+            sms_gateways: [],
+            require_description: target.type === "hotp"
+          })
+        )
+      );
+      (pendingChangesService.registerHasChanges as jest.Mock).mockClear();
+      fixture = TestBed.createComponent(TokenEnrollmentComponent);
+      component = fixture.componentInstance;
+      await flushFixture(fixture);
+    });
+
+    it("reports no changes before any control is touched", () => {
+      expect(component.isDirty()).toBe(false);
+      expect(hasChanges()()).toBe(false);
+    });
+
+    it("writes the container input to the model and reports changes", async () => {
+      await typeInto(fixture, container(), "CONT-7");
+
+      expect(component.selectedContainer()).toBe("CONT-7");
+      expect(component.selectedContainerForm().dirty()).toBe(true);
+      expect(hasChanges()()).toBe(true);
+    });
+
+    it("writes a container picked from the autocomplete to the model and reports changes", async () => {
+      const containers = TestBed.inject(ContainerService) as unknown as MockContainerService;
+      (containers.containersForTokenType as WritableSignal<string[]>).set(["CONT-1", "CONT-2"]);
+      await flushFixture(fixture);
+
+      container().focus();
+      container().dispatchEvent(new Event("focusin"));
+      await flushFixture(fixture);
+      (document.querySelectorAll("mat-option")[1] as HTMLElement).click();
+      await flushFixture(fixture);
+
+      expect(component.selectedContainer()).toBe("CONT-2");
+      expect(component.selectedContainerForm().dirty()).toBe(true);
+      expect(hasChanges()()).toBe(true);
+    });
+
+    it("clears the container through the field and reports changes", async () => {
+      component.selectedContainer.set("CONT-7");
+      await flushFixture(fixture);
+      expect(component.isDirty()).toBe(false);
+
+      component["clearContainer"]();
+
+      expect(component.selectedContainer()).toBe("");
+      expect(component.selectedContainerForm().dirty()).toBe(true);
+      expect(component.isDirty()).toBe(true);
+    });
+
+    it("writes the picked timezone to the model and reports changes", async () => {
+      await pickOption(fixture, fixture.debugElement.query(By.css(".zone-picker mat-select")).componentInstance, 14);
+
+      expect(component.selectedTimezoneOffset()).toBe("+02:00");
+      expect(component.isDirty()).toBe(true);
+    });
+
+    it("writes the validity times to the model and reports changes", async () => {
+      await typeInto(fixture, timeInputs()[0], "08:30");
+      await typeInto(fixture, timeInputs()[1], "17:45");
+
+      expect(component.selectedStartTime()).toBe("08:30");
+      expect(component.selectedEndTime()).toBe("17:45");
+      expect(component.selectedStartTimeForm().dirty()).toBe(true);
+      expect(component.selectedEndTimeForm().dirty()).toBe(true);
+    });
+
+    it("writes the typed validity dates to the model and reports changes", async () => {
+      const [startDate, endDate] = Array.from(
+        fixture.nativeElement.querySelectorAll(".date-picker input")
+      ) as HTMLInputElement[];
+
+      await typeInto(fixture, startDate, "2026-03-04");
+      await typeInto(fixture, endDate, "2026-05-06");
+
+      expect(component.selectedStartDate()?.getMonth()).toBe(2);
+      expect(component.selectedEndDate()?.getDate()).toBe(6);
+      expect(component.selectedStartDateForm().dirty()).toBe(true);
+      expect(component.selectedEndDateForm().dirty()).toBe(true);
+    });
+
+    it("writes null for a validity date that cannot be parsed", async () => {
+      const [startDate] = Array.from(
+        fixture.nativeElement.querySelectorAll(".date-picker input")
+      ) as HTMLInputElement[];
+      component.selectedStartDate.set(new Date("2026-03-04"));
+
+      await typeInto(fixture, startDate, "not a date");
+
+      expect(component.selectedStartDate()).toBeNull();
+    });
+
+    it("touches every field on a refused enrollment so the errors render", async () => {
+      expect(errors()).toHaveLength(0);
+
+      await component.enrollToken();
+      await flushFixture(fixture);
+
+      expect(component.descriptionForm().touched()).toBe(true);
+      expect(errors().join(" ")).toContain("Description is required");
+    });
+
+    it("renders the length error for a description above the maximum", async () => {
+      const description = fixture.nativeElement.querySelector("textarea") as HTMLTextAreaElement;
+
+      await typeInto(fixture, description, "x".repeat(tokenService.maxDescriptionLength + 1));
+      description.dispatchEvent(new Event("blur"));
+      await flushFixture(fixture);
+
+      expect(component.isFormInvalid()).toBe(true);
+      expect(errors().join(" ")).toContain("must not exceed");
+    });
+
+    it("treats a description of only whitespace as missing while a description is required", async () => {
+      expect(component.descriptionRequired()).toBe(true);
+      const description = fixture.nativeElement.querySelector("textarea") as HTMLTextAreaElement;
+
+      await typeInto(fixture, description, "   ");
+      description.dispatchEvent(new Event("blur"));
+      await flushFixture(fixture);
+
+      expect(component.descriptionForm().valid()).toBe(false);
+      expect(component.isFormInvalid()).toBe(true);
+      expect(errors().join(" ")).toContain("Description is required");
+    });
+
+    it("accepts a description of exactly the maximum length", async () => {
+      const description = fixture.nativeElement.querySelector("textarea") as HTMLTextAreaElement;
+
+      await typeInto(fixture, description, "x".repeat(tokenService.maxDescriptionLength));
+      description.dispatchEvent(new Event("blur"));
+      await flushFixture(fixture);
+
+      expect(component.descriptionForm().valid()).toBe(true);
+      expect(errors().join(" ")).not.toContain("must not exceed");
+    });
+
+    it("renders the user errors on a refused enrollment of a type that needs a user", async () => {
+      tokenService.selectedTokenType.set({ key: "webauthn", name: "Webauthn", info: "", text: "" });
+      await flushFixture(fixture);
+      expect(component.isFormInvalid()).toBe(true);
+
+      await component.enrollToken();
+      await flushFixture(fixture);
+
+      expect(errors().join(" ")).toContain("User Realm is required");
+      expect(notificationServiceMock.warning).toHaveBeenCalledWith(
+        "Please fill in all required fields or correct invalid entries."
+      );
+    });
+
+    it("reads the validity of the user assignment", async () => {
+      tokenService.selectedTokenType.set({ key: "webauthn", name: "Webauthn", info: "", text: "" });
+      component.description.set("a token");
+      await flushFixture(fixture);
+      expect(component.isFormInvalid()).toBe(true);
+
+      userService.selectedUserRealm.set("realm1");
+      userService.selectedUser.set({ username: "alice" } as UserData);
+      await flushFixture(fixture);
+
+      expect(component.userAssignmentComponent()?.valid()).toBe(true);
+      expect(component.isFormInvalid()).toBe(false);
+    });
+
+    it("does not require a user for a type that works without one", () => {
+      tokenService.selectedTokenType.set({ key: "hotp", name: "HOTP", info: "", text: "" });
+      component.description.set("a token");
+
+      expect(component.isFormInvalid()).toBe(false);
+    });
+
+    it("falls back to the session user where the assignment component is not rendered", async () => {
+      const selfService = TestBed.createComponent(TokenEnrollmentSelfServiceComponent);
+      tokenService.selectedTokenType.set({ key: "webauthn", name: "Webauthn", info: "", text: "" });
+      userService.selectedUser.set(null);
+      await flushFixture(selfService);
+
+      expect(selfService.componentInstance.isFormInvalid()).toBe(true);
+
+      userService.selectedUser.set({ username: "alice" } as UserData);
+      await flushFixture(selfService);
+      expect(selfService.componentInstance.isFormInvalid()).toBe(false);
+    });
+
+    it("keeps validChanges false while the user is missing", async () => {
+      const validChanges = (pendingChangesService.registerValidChanges as jest.Mock).mock.calls[0][0] as () => boolean;
+      tokenService.selectedTokenType.set({ key: "webauthn", name: "Webauthn", info: "", text: "" });
+      userService.selectedUser.set(null);
+      await flushFixture(fixture);
+
+      expect(validChanges()).toBe(false);
     });
   });
 
@@ -1113,7 +2269,50 @@ describe("TokenEnrollmentComponent", () => {
       component.ngOnDestroy();
       expect(pendingChangesService.clearAllRegistrations).toHaveBeenCalled();
     });
+
+    it("registers the guard again after a cancelled enrollment", async () => {
+      tokenService.selectedTokenType.set({ key: "push", name: "Push", info: "", text: "" });
+      installStrategy(component, {
+        buildEnrollmentArgs: jest.fn().mockReturnValue({
+          data: { type: "push" },
+          mapper: jest.fn() as unknown as TokenApiPayloadMapper<TokenEnrollmentData>
+        }),
+        onEnrollmentResponse: jest.fn().mockResolvedValue(ENROLLMENT_CANCELLED)
+      });
+      tokenService.enrollToken.mockReturnValueOnce(
+        of({ result: { status: true }, detail: { serial: "PIPU0004", rollout_state: "clientwait" } })
+      );
+      const registerHasChanges = pendingChangesService.registerHasChanges as jest.Mock;
+      registerHasChanges.mockClear();
+      pendingChangesService.clearAllRegistrations.mockClear();
+
+      await component.enrollToken();
+
+      expect(registerHasChanges).toHaveBeenCalledTimes(1);
+      const lastClear = Math.max(0, ...pendingChangesService.clearAllRegistrations.mock.invocationCallOrder);
+      expect(registerHasChanges.mock.invocationCallOrder[0]).toBeGreaterThan(lastClear);
+    });
+
+    it("does not register the guard of a destroyed component when a dialog closes late", () => {
+      fixture.destroy();
+      const registerHasChanges = pendingChangesService.registerHasChanges as jest.Mock;
+      registerHasChanges.mockClear();
+
+      component.resetEnrollment();
+
+      expect(registerHasChanges).not.toHaveBeenCalled();
+    });
   });
+
+  it(
+    "passes the axe accessibility checks",
+    async () => {
+      fixture.detectChanges();
+
+      expect(await axe(fixture.nativeElement)).toHaveNoViolations();
+    },
+    AXE_TIMEOUT
+  );
 });
 
 describe("token-enrollment constants", () => {

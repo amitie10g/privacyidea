@@ -795,6 +795,20 @@ describe("PasskeyFinalizeApiPayloadMapper", () => {
     const p = mapper.toApiPayload(d);
     expect(p.credProps).toEqual({ rk: true });
   });
+
+  it("includes transports only if the list is not empty", () => {
+    expect(mapper.toApiPayload({ ...base(), transports: ["nfc", "usb"] }).transports).toEqual(["nfc", "usb"]);
+    expect(mapper.toApiPayload({ ...base(), transports: [] }).transports).toBeUndefined();
+    expect(mapper.toApiPayload(base()).transports).toBeUndefined();
+  });
+
+  it("includes only the PRF flag, never the PRF results", () => {
+    const results = { first: new Uint8Array([1]).buffer };
+    expect(mapper.toApiPayload({ ...base(), prf: { enabled: true, results } }).prf).toStrictEqual({ enabled: true });
+    expect(mapper.toApiPayload({ ...base(), prf: { enabled: false } }).prf).toStrictEqual({ enabled: false });
+    expect(mapper.toApiPayload({ ...base(), prf: { results } }).prf).toBeUndefined();
+    expect(mapper.toApiPayload(base()).prf).toBeUndefined();
+  });
 });
 
 describe("PushApiPayloadMapper", () => {
@@ -1060,6 +1074,11 @@ describe("SmsApiPayloadMapper", () => {
     expect("sms.identifier" in p).toBe(false);
   });
 
+  it("sends no gateway for an empty gateway", () => {
+    const p = mapper.toApiPayload({ ...base(), smsGateway: "" });
+    expect(Object.keys(p)).not.toContain("sms.identifier");
+  });
+
   it("fromTokenDetailsToEnrollmentData maps TokenDetails to SmsEnrollmentData", () => {
     const details = {
       tokentype: "sms",
@@ -1076,6 +1095,16 @@ describe("SmsApiPayloadMapper", () => {
     expect(result.smsGateway).toBe("1234");
     expect(result.phoneNumber).toBe("0123456789");
     expect(result.readNumberDynamically).toBe(false);
+  });
+
+  it.each([
+    ["enrolled", true],
+    ["verify", false],
+    ["", false]
+  ])("fromTokenDetailsToEnrollmentData keeps the stored gateway only for rollout state %p", (state, kept) => {
+    const details = { tokentype: "sms", rollout_state: state, info: { "sms.identifier": "gwX" }, serial: "S1" };
+    const result = mapper.fromTokenDetailsToEnrollmentData(details as unknown as TokenDetails);
+    expect(result.storedGatewayKept).toBe(kept);
   });
 
   it("fromTokenDetailsToEnrollmentData maps TokenDetails to SmsEnrollmentData dynamic phone", () => {

@@ -16,7 +16,7 @@
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  **/
-import { Component, computed, effect, forwardRef, inject, input, signal } from "@angular/core";
+import { Component, computed, forwardRef, inject, input, linkedSignal, untracked } from "@angular/core";
 import { disabled, form, FormField, required, validate } from "@angular/forms/signals";
 import { MatCheckbox } from "@angular/material/checkbox";
 import { MatError, MatFormField, MatHint, MatLabel } from "@angular/material/form-field";
@@ -24,12 +24,22 @@ import { MatInput } from "@angular/material/input";
 import { MatOption, MatSelect } from "@angular/material/select";
 import { TokenEnrollmentData } from "@app/mappers/token-api-payload/_token-api-payload.mapper";
 import { HotpApiPayloadMapper, HotpEnrollmentData } from "@app/mappers/token-api-payload/hotp-token-api-payload.mapper";
-import { HOTP_HASHLIB, HOTP_OTP_LENGTH } from "@constants/token.constants";
+import { DEFAULT_OTP_LENGTH, HOTP_HASHLIB } from "@constants/token.constants";
 import { EnrollmentArgs, EnrollTokenBase } from "@components/token/token-enrollment/enroll-token-base";
+import {
+  FieldPreset,
+  loadedEnrollmentPolicies,
+  numericPolicyValue,
+  presetOrChoice,
+  samePreset,
+  twoStepMode
+} from "@components/token/token-enrollment/enrollment-policy-values";
 import { AuthService, AuthServiceInterface } from "@services/auth/auth.service";
 import { NotificationService, NotificationServiceInterface } from "@services/notification/notification.service";
 import { SystemService, SystemServiceInterface } from "@services/system/system.service";
-import { TokenService, TokenServiceInterface } from "@services/token/token.service";
+import { EnrollmentPolicyState, TokenService, TokenServiceInterface } from "@services/token/token.service";
+import { ERR } from "@utils/form-rules.utils";
+import { hasError } from "@utils/form-state.utils";
 
 export interface HotpEnrollmentOptions extends TokenEnrollmentData {
   type: "hotp";
@@ -64,82 +74,104 @@ export class EnrollHotpComponent extends EnrollTokenBase<HotpEnrollmentData> {
   enrollmentData = input<HotpEnrollmentData | null>();
   wizard = input<boolean>(false);
   disabled = input<boolean>(false);
+  enrollmentPolicies = input<EnrollmentPolicyState>({ state: "unrestricted" });
 
-  twoStep = computed(() => this.authService.check2Step("hotp"));
-  twoStepEnabled = signal<boolean>(false);
-  generateOnServer = signal<boolean>(true);
-  otpKey = signal<string>("");
-  otpLength = signal<number>(6);
-  hashAlgorithm = signal<string>("sha1");
+  private readonly policies = computed(() => loadedEnrollmentPolicies(this.enrollmentPolicies()));
+  private readonly policiesPending = computed(() => this.enrollmentPolicies().state === "pending");
+  private readonly hashlibPolicy = computed(() => this.policies()?.defaults.hashlib || undefined);
+  private readonly otpLengthPolicy = computed(() => numericPolicyValue(this.policies()?.defaults.otplen));
 
-  twoStepDisabled = computed(() => this.disabled() || this.twoStep() === "force");
+  twoStep = computed(() => twoStepMode(this.enrollmentPolicies()));
+  forceServerGenerate = computed(() => !!this.policies()?.force_server_generate);
+
+  // Policy value first, then the enrollment data (rollover, template), then the token configuration default.
+  twoStepEnabled = linkedSignal(() => this.twoStep() === "force" || !!this.enrollmentData()?.twoStepInit);
+  generateOnServer = linkedSignal(
+    () => this.forceServerGenerate() || this.twoStepEnabled() || (this.enrollmentData()?.generateOnServer ?? true)
+  );
+  otpKey = linkedSignal(() => this.enrollmentData()?.otpKey ?? "");
+  private readonly otpLengthPreset = computed<FieldPreset<number>>(
+    () => {
+      const policy = this.otpLengthPolicy();
+      return {
+        value:
+          policy ??
+          this.enrollmentData()?.otpLength ??
+          (parseInt(this.systemService.systemConfig()[DEFAULT_OTP_LENGTH], 10) || 6),
+        locked: policy !== undefined
+      };
+    },
+    { equal: samePreset }
+  );
+  private readonly hashAlgorithmPreset = computed<FieldPreset<string>>(
+    () => {
+      const policy = this.hashlibPolicy();
+      return {
+        value:
+          policy ?? (this.enrollmentData()?.hashAlgorithm || this.systemService.systemConfig()[HOTP_HASHLIB] || "sha1"),
+        locked: policy !== undefined
+      };
+    },
+    { equal: samePreset }
+  );
+  // A value the user picked is kept when the preset changes later, even one that equals the preset. The flag is set
+  // by the user event of the field in the template, never by a programmatic change. A policy that locks the field
+  // drops the pick, so the default shows again once the policy no longer applies.
+  protected readonly otpLengthChosen = linkedSignal<FieldPreset<number>, boolean>({
+    source: this.otpLengthPreset,
+    computation: (preset, previous) => !preset.locked && (previous?.value ?? false)
+  });
+  protected readonly hashAlgorithmChosen = linkedSignal<FieldPreset<string>, boolean>({
+    source: this.hashAlgorithmPreset,
+    computation: (preset, previous) => !preset.locked && (previous?.value ?? false)
+  });
+  otpLength = linkedSignal<FieldPreset<number>, number>({
+    source: this.otpLengthPreset,
+    computation: (preset, previous) => presetOrChoice(preset, previous, untracked(this.otpLengthChosen))
+  });
+  hashAlgorithm = linkedSignal<FieldPreset<string>, string>({
+    source: this.hashAlgorithmPreset,
+    computation: (preset, previous) => presetOrChoice(preset, previous, untracked(this.hashAlgorithmChosen))
+  });
+
+  twoStepDisabled = computed(() => this.disabled() || this.policiesPending() || this.twoStep() === "force");
+  override readonly fieldsInvalid = computed(() => !this.generateOnServer() && !this.otpKeyForm().valid());
+
   generateOnServerDisabled = computed(
     () =>
       this.disabled() ||
+      this.policiesPending() ||
       this.twoStep() === "force" ||
       (this.twoStep() === "allow" && this.twoStepEnabled()) ||
-      this.authService.checkForceServerGenerateOTPKey("hotp")
+      this.forceServerGenerate()
   );
+
+  protected readonly hasError = hasError;
+  protected readonly ERR = ERR;
+
+  twoStepEnabledForm = form(this.twoStepEnabled, (f) => {
+    disabled(f, () => this.twoStepDisabled());
+  });
+
+  generateOnServerForm = form(this.generateOnServer, (f) => {
+    disabled(f, () => this.generateOnServerDisabled());
+  });
 
   otpKeyForm = form(this.otpKey, (f) => {
     required(f);
-    validate(f, (ctx) => (ctx.value().length < 16 ? [{ kind: "minlength" }] : []));
+    validate(f, (ctx) => (ctx.value().length < 16 ? [{ kind: ERR.minLength }] : []));
     disabled(f, () => this.disabled() || this.generateOnServer() || this.twoStepEnabled());
   });
 
   otpLengthForm = form(this.otpLength, (f) => {
     required(f);
-    disabled(f, () => this.disabled() || !!this.authService.rightsWithValues()[HOTP_OTP_LENGTH]);
+    disabled(f, () => this.disabled() || this.policiesPending() || this.otpLengthPolicy() !== undefined);
   });
 
   hashAlgorithmForm = form(this.hashAlgorithm, (f) => {
     required(f);
-    disabled(f, () => this.disabled() || !!this.authService.rightsWithValues()[HOTP_HASHLIB]);
+    disabled(f, () => this.disabled() || this.policiesPending() || this.hashlibPolicy() !== undefined);
   });
-
-  constructor() {
-    super();
-
-    effect(() => {
-      const hashlib = this.authService.rightsWithValues()[HOTP_HASHLIB];
-      if (hashlib) this.hashAlgorithm.set(hashlib);
-      const otpLengthPolicy = this.authService.rightsWithValues()[HOTP_OTP_LENGTH];
-      if (otpLengthPolicy) {
-        const parsedLength = parseInt(otpLengthPolicy, 10);
-        if (!isNaN(parsedLength)) this.otpLength.set(parsedLength);
-      }
-    });
-
-    // Force two-step when policy requires it
-    effect(() => {
-      if (this.twoStep() === "force") {
-        this.twoStepEnabled.set(true);
-        this.generateOnServer.set(true);
-      }
-    });
-
-    // Force generateOnServer when policy requires it
-    effect(() => {
-      if (this.authService.checkForceServerGenerateOTPKey("hotp")) this.generateOnServer.set(true);
-    });
-
-    // When twoStep is enabled with "allow" policy, force generateOnServer=true
-    effect(() => {
-      if (this.twoStep() === "allow" && this.twoStepEnabled()) this.generateOnServer.set(true);
-    });
-
-    // Apply initial enrollment data
-    effect(() => {
-      const data = this.enrollmentData();
-      if (data) {
-        this.generateOnServer.set(data.generateOnServer ?? true);
-        this.otpLength.set(data.otpLength ?? 6);
-        this.hashAlgorithm.set(data.hashAlgorithm ?? "sha1");
-        if (data.twoStepInit) this.twoStepEnabled.set(data.twoStepInit);
-        if (data.otpKey) this.otpKey.set(data.otpKey);
-      }
-    });
-  }
 
   buildEnrollmentArgs(basicOptions: TokenEnrollmentData): EnrollmentArgs<HotpEnrollmentData> | null {
     const enrollmentData: HotpEnrollmentOptions = {

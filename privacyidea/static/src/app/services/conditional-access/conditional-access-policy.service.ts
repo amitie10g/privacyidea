@@ -54,8 +54,11 @@ export type AuthEventType =
   | "ENROLLMENT_CANCELED_FAIL"
   | "ENROLLMENT_FAIL"
   | "UNKNOWN_FAIL_REASON"
+  | "POST_AUTHENTICATION_FAIL"
   | "DEVICE_TOKEN_REUSED"
-  | "SUSPENDED_API_KEY_USED";
+  | "SUSPENDED_API_KEY_USED"
+  | "OFFLINE_REFILL_SUCCESS"
+  | "OFFLINE_REFILL_FAIL";
 
 export type ConditionalAccessActionType =
   | "LOCK_USER"
@@ -64,7 +67,8 @@ export type ConditionalAccessActionType =
   | "EMAIL_USER"
   | "BLOCK_IP"
   | "PERMANENT_BLOCK_IP"
-  | "DENY";
+  | "DENY"
+  | "WEBHOOK";
 
 // The identity a policy counts and acts on.
 export type ConditionalAccessTarget = "user" | "source_ip";
@@ -122,6 +126,11 @@ export interface ConditionalAccessStageAction {
   // when true it keeps firing while the count stays at or above the threshold.
   retrigger_above_threshold?: boolean;
 }
+
+// The actions that state a standing verdict instead of reacting to a failure count. They are the only ones a
+// stage may carry at threshold 0, where they then apply to every request the policy covers - mirroring
+// DECISION_ACTIONS and _validate_threshold_for_actions in lib/conditional_access/policy.py.
+export const STANDING_DECISION_ACTIONS: string[] = ["DENY"];
 
 export interface ConditionalAccessPolicyStage {
   id?: number;
@@ -284,6 +293,15 @@ export function actionValueError(action: ConditionalAccessStageAction): string |
       return missing.length > 0
         ? $localize`:@@conditionalAccess.fillSubjectBodyWithout:Fill in the subject and body; without them no email is sent.`
         : null;
+    }
+    case "WEBHOOK": {
+      // Unlike the email actions' smtp_identifier, this one is required: without it the action names no
+      // endpoint at all, so it could only ever be skipped (_validate_webhook_action_value on the server).
+      const webhook =
+        value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+      return String(webhook["webhook"] ?? "").trim()
+        ? null
+        : $localize`:@@conditionalAccess.pickWebhookToFire:Pick the webhook to fire; without one this action never runs.`;
     }
     default:
       // The PERMANENT_* restrictions and the DENY decision never read a value, and the backend rejects

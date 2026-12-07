@@ -17,7 +17,8 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  **/
 
-import { Component, computed, inject, input, output, signal } from "@angular/core";
+import { Component, computed, inject, input, linkedSignal, output } from "@angular/core";
+import { FieldTree } from "@angular/forms/signals";
 import { MatButtonModule } from "@angular/material/button";
 import { MatCheckboxModule } from "@angular/material/checkbox";
 import { MatExpansionModule } from "@angular/material/expansion";
@@ -26,8 +27,9 @@ import { MatIconModule } from "@angular/material/icon";
 import { MatInputModule } from "@angular/material/input";
 import { MatSelectModule } from "@angular/material/select";
 import { AuthService, AuthServiceInterface } from "@services/auth/auth.service";
+import { DURATION_UNIT_FACTORS, DurationUnit, largestWholeDurationUnit } from "@utils/duration-unit.utils";
+import { CA_ERR } from "@services/conditional-access/conditional-access-policy-form";
 import {
-  actionValueError,
   ConditionalAccessPolicyService,
   ConditionalAccessPolicyServiceInterface,
   ConditionalAccessActionType,
@@ -36,6 +38,7 @@ import {
   parseActionDurationSeconds
 } from "@services/conditional-access/conditional-access-policy.service";
 import { SmtpService, SmtpServiceInterface } from "@services/smtp/smtp.service";
+import { WebhookService, WebhookServiceInterface } from "@services/webhook/webhook.service";
 import { InfoHintComponent } from "@components/shared/info-hint/info-hint.component";
 
 // One-line explanation of what each action does, shown under the action select.
@@ -46,25 +49,17 @@ const ACTION_DESCRIPTIONS: Record<ConditionalAccessActionType, string> = {
   PERMANENT_BLOCK_IP: $localize`:@@conditionalAccess.blockRequestSSource:Block the request's source IP until an administrator unblocks it.`,
   EMAIL_ADMIN: $localize`:@@conditionalAccess.sendNotificationEmailAdmin:Send a notification email to an admin recipient group.`,
   EMAIL_USER: $localize`:@@conditionalAccess.sendNotificationEmailAffected:Send a notification email to the affected user.`,
-  DENY: $localize`:@@conditionalAccess.rejectRequestClearsItself:Reject the request; it clears itself as failures age out of the window.`
+  DENY: $localize`:@@conditionalAccess.rejectRequestClearsItself:Reject the request; it clears itself as failures age out of the window.`,
+  WEBHOOK: $localize`:@@conditionalAccess.fireConfiguredWebhook:Fire a configured webhook, to notify another system such as a SIEM.`
 };
 
 // How a given action type's action_value is edited:
 // - "duration": a single integer (seconds), written as a plain number. The object form carrying
 //   duration_seconds is also accepted on read, because a policy written through the API may use it.
 // - "email": a JSON object with the fields listed in EMAIL_FIELDS.
+// - "webhook": a JSON object naming the webhook definition to fire, plus an optional payload template.
 // - "none": the action takes no value (stored as null).
-type ActionValueMode = "duration" | "email" | "none";
-
-// The duration is always stored and sent to the backend in seconds; the unit select only changes
-// how it is entered and displayed.
-type DurationUnit = "seconds" | "minutes" | "hours";
-
-const DURATION_UNIT_FACTORS: Record<DurationUnit, number> = {
-  seconds: 1,
-  minutes: 60,
-  hours: 3600
-};
+type ActionValueMode = "duration" | "email" | "webhook" | "none";
 
 interface EmailField {
   key: string;
@@ -84,25 +79,28 @@ interface EmailField {
 // to list configured servers (see emailFields).
 const SMTP_TEXT_HINT = $localize`:@@conditionalAccess.typeNameListingServers:Type the name: listing the servers needs the smtpserver_read right.`;
 
+// The same fallback for the webhook identifier; /webhook/ requires webhook_read.
+const WEBHOOK_TEXT_HINT = $localize`:@@conditionalAccess.typeNameListingWebhooks:Type the name: listing the webhooks needs the webhook_read right.`;
+
 // Order matters for layout: the three short fields come first to share one wrapping row, then the
 // wide subject/body textareas flow onto their own rows.
 const EMAIL_FIELDS: readonly EmailField[] = [
   {
     key: "smtp_identifier",
-    label: $localize`:@@conditionalAccess.smtpServer:SMTP server`,
+    label: $localize`:@@conditionalAccess.smtpServer:SMTP Server`,
     kind: "smtp",
     hint: $localize`:@@conditionalAccess.configuredSmtpServerSends:The configured SMTP server that sends the email.`
   },
   {
     key: "recipient_group",
-    label: $localize`:@@conditionalAccess.recipientGroup:Recipient group`,
+    label: $localize`:@@conditionalAccess.recipientGroup:Recipient Group`,
     kind: "text",
     onlyAdmin: true,
     hint: $localize`:@@conditionalAccess.adminGroupNotifyE:Admin group to notify, e.g. internal_admins.`
   },
   {
     key: "mimetype",
-    label: $localize`:@@conditionalAccess.mimeType:MIME type`,
+    label: $localize`:@@conditionalAccess.mimeType:MIME Type`,
     kind: "select",
     options: ["plain", "html"]
   },
@@ -160,6 +158,13 @@ const EMAIL_PLACEHOLDERS: readonly EmailPlaceholder[] = [
   { tag: "{surname}", description: $localize`:@@conditionalAccess.surnameUser:Surname of the user` }
 ];
 
+// What a WEBHOOK payload can substitute: the base tags only. {email}, {givenname} and {surname} are
+// resolver-backed and fetched lazily by the email action alone (_send_action_email), so a webhook
+// payload referencing them would render them unsubstituted.
+const WEBHOOK_PLACEHOLDERS: readonly EmailPlaceholder[] = EMAIL_PLACEHOLDERS.filter(
+  (placeholder) => !["{email}", "{givenname}", "{surname}"].includes(placeholder.tag)
+);
+
 @Component({
   selector: "app-conditional-access-action-item",
   standalone: true,
@@ -180,19 +185,29 @@ export class ConditionalAccessActionItemComponent {
   protected readonly policyService: ConditionalAccessPolicyServiceInterface = inject(ConditionalAccessPolicyService);
   private readonly authService: AuthServiceInterface = inject(AuthService);
   private readonly smtpService: SmtpServiceInterface = inject(SmtpService);
+  readonly webhookPlaceholders = WEBHOOK_PLACEHOLDERS;
 
-  readonly action = input.required<ConditionalAccessStageAction>();
+  // The fields of this action in the policy form. The rules that judge it (allowed for the target, in conflict with
+  // another action, a value it can act on) live in the form and show here as its errors.
+  readonly action = input.required<FieldTree<ConditionalAccessStageAction>>();
   // The whole stage's action list plus this action's place in it, so the picker can grey out the types
   // another action already occupies and this action can say why it collides with one of them.
   readonly siblingActions = input<ConditionalAccessStageAction[]>([]);
   readonly actionIndex = input<number>(0);
   readonly target = input<ConditionalAccessTarget>("user");
-  readonly updateAction = output<Partial<ConditionalAccessStageAction>>();
   readonly removeAction = output<void>();
 
   readonly emailPlaceholders = EMAIL_PLACEHOLDERS;
+  // Whether the configured webhooks can be listed: /webhook/ requires webhook_read, so without it
+  // the list is never fetched (see WebhookService) and the identifier falls back to a free-text input
+  // carrying WEBHOOK_TEXT_HINT - the same treatment the SMTP identifier gets.
+  readonly webhooksListable = computed<boolean>(() => this.authService.actionAllowed("webhook_read"));
 
-  readonly actionDescription = computed<string>(() => ACTION_DESCRIPTIONS[this.action().action_type] ?? "");
+  // The action as stored; its edits go through patch(), which writes the same model the form rules read.
+  protected readonly current = computed(() => this.action()().value());
+  private readonly errors = computed(() => this.action()().errors());
+
+  readonly actionDescription = computed<string>(() => ACTION_DESCRIPTIONS[this.current().action_type] ?? "");
 
   // Whether the configured SMTP servers can be listed for the identifier field: /smtpserver/ requires
   // smtpserver_read, so without it the list is never fetched (see SmtpService); the email actions stay
@@ -205,18 +220,16 @@ export class ConditionalAccessActionItemComponent {
   // being dropped on the next save.
   readonly allowedActionTypes = computed<ConditionalAccessActionType[]>(() => {
     const allowed = this.policyService.actionsForTarget(this.target());
-    const current = this.action().action_type;
+    const current = this.current().action_type;
     return allowed.includes(current) ? allowed : [...allowed, current];
   });
 
-  // Whether the selected action is valid for the current target. Changing the
-  // target can leave a stale, now-incompatible action (e.g. LOCK_USER after
-  // switching to source_ip); flag it so it's fixed before the backend 400s. While
-  // the allowed list is still loading (empty) we cannot judge, so treat as valid.
-  readonly isActionAllowedForTarget = computed<boolean>(() => {
-    const allowed = this.policyService.actionsForTarget(this.target());
-    return allowed.length === 0 || allowed.includes(this.action().action_type);
-  });
+  // Whether the selected action is valid for the current target. Changing the target can leave a stale,
+  // now-incompatible action (e.g. LOCK_USER after switching to source_ip); it is flagged so it's fixed before the
+  // backend 400s. While the allowed list is still loading the form cannot judge and lets the action pass.
+  readonly isActionAllowedForTarget = computed<boolean>(
+    () => !this.errors().some((error) => error.kind === CA_ERR.stageActionNotAllowed)
+  );
 
   // The types this action may not switch to: taken by another action on the same stage, or mutually
   // exclusive with one. This action's own index is excluded, so its current type is never disabled.
@@ -224,29 +237,17 @@ export class ConditionalAccessActionItemComponent {
     this.policyService.unavailableActionTypes(this.siblingActions(), this.target(), this.actionIndex())
   );
 
-  // Why this action collides with an earlier one on the same stage, or null when it does not. The backend
-  // rejects both shapes (_validate_stage_action_combination), so it is flagged here rather than left to the
-  // save - mirroring isActionAllowedForTarget.
-  readonly actionConflict = computed<"duplicate" | "exclusive" | null>(() =>
-    this.policyService.actionConflict(this.siblingActions(), this.actionIndex(), this.target())
+  // Why this action collides with an earlier one on the same stage, or empty when it does not. The backend rejects both
+  // shapes (_validate_stage_action_combination), so it is flagged here rather than left to the save.
+  readonly conflictMessage = computed<string>(
+    () => this.errors().find((error) => error.kind === CA_ERR.stageActionConflict)?.message ?? ""
   );
-
-  readonly conflictMessage = computed<string>(() => {
-    switch (this.actionConflict()) {
-      case "duplicate":
-        return $localize`:@@conditionalAccess.actionAlreadyStageOnly:This action is already on this stage. Only the email actions may be added more than once.`;
-      case "exclusive":
-        return $localize`:@@conditionalAccess.actionContradictsAnotherAction:This action contradicts another action on this stage. Remove one of them.`;
-      default:
-        return "";
-    }
-  });
 
   // Effective checkbox state; when the action carries no explicit value, the display mirrors the
   // server's action-aware default, where the standing DENY verdict re-triggers and the
   // lock/email/block effects fire once at the threshold.
   readonly retriggerChecked = computed<boolean>(() => {
-    const action = this.action();
+    const action = this.current();
     if (action.retrigger_above_threshold != null) {
       return action.retrigger_above_threshold;
     }
@@ -254,16 +255,18 @@ export class ConditionalAccessActionItemComponent {
   });
 
   readonly valueMode = computed<ActionValueMode>(() =>
-    ConditionalAccessActionItemComponent.modeFor(this.action().action_type)
+    ConditionalAccessActionItemComponent.modeFor(this.current().action_type)
   );
 
   // What is missing from this action's value, or null when the backend would accept it. Shown next to the
   // field so the admin fixes it here rather than reading a 400 after saving; the edit page gates Save on the
   // same rule (see actionValuesValid).
-  readonly actionValueError = computed<string | null>(() => actionValueError(this.action()));
+  readonly actionValueError = computed<string | null>(
+    () => this.errors().find((error) => error.kind === CA_ERR.stageActionValue)?.message ?? null
+  );
 
   readonly emailFields = computed<EmailField[]>(() => {
-    const isAdmin = this.action().action_type === "EMAIL_ADMIN";
+    const isAdmin = this.current().action_type === "EMAIL_ADMIN";
     const fields = EMAIL_FIELDS.filter((field) => isAdmin || !field.onlyAdmin);
     if (this.smtpServersListable()) {
       return fields;
@@ -302,6 +305,29 @@ export class ConditionalAccessActionItemComponent {
     const current = this.emailFieldValue("smtp_identifier");
     return identifiers.length > 0 && !identifiers.includes(current) ? current : "";
   });
+  // Options of the webhook select: the configured identifiers plus the one the action already carries
+  // when not among them, so mat-select does not render a blank trigger for a value the admin needs to see.
+  readonly webhookOptions = computed<string[]>(() => {
+    const identifiers = this.webhookIdentifiers();
+    const current = this.webhookFieldValue("webhook");
+    return current && !identifiers.includes(current) ? [...identifiers, current] : identifiers;
+  });
+
+  // Stored identifier naming a webhook that is no longer configured, in which case fire_webhook() finds
+  // nothing and the action is skipped with a log line; judged only against a non-empty list, since until
+  // /webhook/ has answered, calling the stored one gone would be a guess.
+  readonly staleWebhookIdentifier = computed<string>(() => {
+    const identifiers = this.webhookIdentifiers();
+    const current = this.webhookFieldValue("webhook");
+    return identifiers.length > 0 && !identifiers.includes(current) ? current : "";
+  });
+  readonly webhookTextHint = WEBHOOK_TEXT_HINT;
+  private readonly webhookService: WebhookServiceInterface = inject(WebhookService);
+
+  readonly webhookIdentifiers = computed<string[]>(() => this.webhookService.webhookIdentifiers());
+
+  // Nothing can be said about the webhooks while the request is in flight.
+  readonly webhooksLoading = computed<boolean>(() => this.webhookService.webhookResource.isLoading());
 
   private static modeFor(actionType: ConditionalAccessActionType): ActionValueMode {
     if (actionType === "LOCK_USER" || actionType === "BLOCK_IP") {
@@ -310,23 +336,38 @@ export class ConditionalAccessActionItemComponent {
     if (actionType === "EMAIL_ADMIN" || actionType === "EMAIL_USER") {
       return "email";
     }
+    if (actionType === "WEBHOOK") {
+      return "webhook";
+    }
     return "none";
   }
 
   private emailValue(): Record<string, unknown> {
-    const value = this.action().action_value;
+    const value = this.current().action_value;
     return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
   }
 
-  readonly durationUnit = signal<DurationUnit>("seconds");
-
-  readonly durationUnits: readonly DurationUnit[] = ["seconds", "minutes", "hours"];
+  // Starts in the coarsest unit the stored duration is a whole number of, and keeps the unit the admin works in while
+  // the duration is the one this item emitted - so typing "60" in seconds does not flip the field to "1" minute.
+  // Any other duration, e.g. once the list (tracked by index) reuses this item for another action, picks the unit
+  // afresh.
+  readonly durationUnit = linkedSignal<number | null, DurationUnit>({
+    source: () => this.durationSeconds(),
+    computation: (seconds, previous) => {
+      const unit = previous?.value;
+      if (unit && (seconds == null || seconds === this.emittedDurationSeconds)) {
+        return unit;
+      }
+      return seconds == null ? "seconds" : largestWholeDurationUnit(seconds);
+    }
+  });
+  private emittedDurationSeconds: number | null = null;
 
   // The raw stored duration in seconds, or null if unset/invalid. Every shape the backend accepts is read,
   // not just the bare number this editor writes, so a duration set through the API renders in the field
   // instead of looking empty.
   private durationSeconds(): number | null {
-    return parseActionDurationSeconds(this.action().action_value);
+    return parseActionDurationSeconds(this.current().action_value);
   }
 
   // Display value in the currently selected unit.
@@ -346,25 +387,29 @@ export class ConditionalAccessActionItemComponent {
     return String(value);
   }
 
+  private patch(partial: Partial<ConditionalAccessStageAction>): void {
+    this.action()().value.update((action) => ({ ...action, ...partial }));
+  }
+
   onActionTypeChange(actionType: ConditionalAccessActionType): void {
     // A value shaped for the previous mode is meaningless in a different one, so it resets when the
     // mode changes (e.g. switching an email object to a duration).
     if (ConditionalAccessActionItemComponent.modeFor(actionType) !== this.valueMode()) {
-      this.updateAction.emit({ action_type: actionType, action_value: null });
+      this.patch({ action_type: actionType, action_value: null });
     } else {
-      this.updateAction.emit({ action_type: actionType });
+      this.patch({ action_type: actionType });
     }
   }
 
   onDurationInput(text: string): void {
     const trimmed = text.trim();
     if (!trimmed) {
-      this.updateAction.emit({ action_value: null });
+      this.patch({ action_value: null });
       return;
     }
     const parsed = parseInt(trimmed, 10);
     const seconds = Number.isNaN(parsed) ? null : parsed * DURATION_UNIT_FACTORS[this.durationUnit()];
-    this.updateAction.emit({ action_value: seconds });
+    this.emitDuration(seconds);
   }
 
   onDurationUnitChange(unit: DurationUnit): void {
@@ -374,8 +419,30 @@ export class ConditionalAccessActionItemComponent {
     this.durationUnit.set(unit);
     const parsed = parseInt(current, 10);
     if (!Number.isNaN(parsed)) {
-      this.updateAction.emit({ action_value: parsed * DURATION_UNIT_FACTORS[unit] });
+      this.emitDuration(parsed * DURATION_UNIT_FACTORS[unit]);
     }
+  }
+
+  private emitDuration(seconds: number | null): void {
+    this.emittedDurationSeconds = seconds;
+    this.patch({ action_value: seconds });
+  }
+
+  webhookFieldValue(key: string): string {
+    const value = this.emailValue()[key];
+    return value == null ? "" : String(value);
+  }
+
+  onWebhookFieldInput(key: string, value: string): void {
+    const next = { ...this.emailValue() };
+    // An emptied field is dropped so the stored object stays minimal; an absent payload means
+    // "send the webhook's own default_payload".
+    if (value === "") {
+      delete next[key];
+    } else {
+      next[key] = value;
+    }
+    this.patch({ action_value: Object.keys(next).length > 0 ? next : null });
   }
 
   onEmailFieldInput(key: string, value: string): void {
@@ -387,11 +454,11 @@ export class ConditionalAccessActionItemComponent {
     } else {
       next[key] = value;
     }
-    this.updateAction.emit({ action_value: Object.keys(next).length > 0 ? next : null });
+    this.patch({ action_value: Object.keys(next).length > 0 ? next : null });
   }
 
   onRetriggerChange(checked: boolean): void {
-    this.updateAction.emit({ retrigger_above_threshold: checked });
+    this.patch({ retrigger_above_threshold: checked });
   }
 
   onRemoveAction(): void {

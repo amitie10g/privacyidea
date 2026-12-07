@@ -53,6 +53,7 @@ import { ServiceIdService } from "@services/service-id/service-id.service";
 import { SessionTimerService } from "@services/session-timer/session-timer.service";
 import { SmsGatewayService } from "@services/sms-gateway/sms-gateway.service";
 import { SmtpService } from "@services/smtp/smtp.service";
+import { WebhookService } from "@services/webhook/webhook.service";
 import { SubscriptionService } from "@services/subscription/subscription.service";
 import { SystemService } from "@services/system/system.service";
 import { ChallengesService } from "@services/token/challenges/challenges.service";
@@ -87,6 +88,7 @@ import {
   MockSessionTimerService,
   MockSmsGatewayService,
   MockSmtpService,
+  MockWebhookService,
   MockSystemService,
   MockTokenService,
   MockTokengroupService,
@@ -98,6 +100,7 @@ import { MockEventService } from "@testing/mock-services/mock-event-service";
 import { MockResolverService } from "@testing/mock-services/mock-resolver-service";
 import { MockSubscriptionService } from "@testing/mock-services/mock-subscription-service";
 import { of } from "rxjs";
+import { axe } from "@testing/axe";
 
 describe("NavigationSelfServiceComponent", () => {
   let component: NavigationSelfServiceComponent;
@@ -154,6 +157,7 @@ describe("NavigationSelfServiceComponent", () => {
         { provide: DialogService, useClass: MockDialogService },
         { provide: ResolverService, useClass: MockResolverService },
         { provide: SmtpService, useClass: MockSmtpService },
+        { provide: WebhookService, useClass: MockWebhookService },
         { provide: RadiusServerService, useClass: MockRadiusService },
         { provide: SmsGatewayService, useClass: MockSmsGatewayService },
         { provide: PrivacyideaServerService, useClass: MockPrivacyideaServerService },
@@ -344,5 +348,11 @@ describe("NavigationSelfServiceComponent", () => {
       .queryAll(By.directive(NavigationSelfServiceButtonComponent))
       .map((d) => (d.componentInstance as NavigationSelfServiceButtonComponent).key());
     expect(keys).toContain(ROUTE_PATHS.CONTAINERS);
+  });
+
+  it("passes the axe accessibility checks", async () => {
+    fixture.detectChanges();
+
+    expect(await axe(fixture.nativeElement)).toHaveNoViolations();
   });
 });

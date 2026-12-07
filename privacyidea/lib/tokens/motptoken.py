@@ -98,11 +98,11 @@ class MotpTokenClass(TokenClass):
                'ui_enroll': ["admin", "user"],
                'policy': {
                    SCOPE.ADMIN: {
-                       PolicyAction.FORCE_SERVER_GENERATE: {'type': 'bool',
+                       PolicyAction.FORCE_SERVER_GENERATE: {'permissive': False, 'type': 'bool',
                                                             'desc': MotpTokenClass.desc_key_gen}
                    },
                    SCOPE.USER: {
-                       PolicyAction.FORCE_SERVER_GENERATE: {'type': 'bool',
+                       PolicyAction.FORCE_SERVER_GENERATE: {'permissive': False, 'type': 'bool',
                                                             'desc': MotpTokenClass.desc_key_gen}
                    },
                    SCOPE.ENROLL: {
@@ -241,7 +241,10 @@ class MotpTokenClass(TokenClass):
 
         if res != -1:
             # on success, we have to save the last attempt
-            self.set_otp_count(res)
+            if not self.advance_otp_count(res):
+                # Another request used this OTP value first, so it is as spent as it is for a later replay.
+                log.info(f"The OTP value of token {self.token.serial} was used by another request.")
+                return -1
 
         return res
 
